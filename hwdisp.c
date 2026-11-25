@@ -636,7 +636,9 @@ static uint16_t *panel_build(const void *src, int w, int h, int pitch_bytes, int
         if (pbgeo[pbi] != geo) { memset(d, 0, PANEL_PW*PANEL_PH*2); pbgeo[pbi] = geo; }
         for (int y=0; y<h; y++){ const uint16_t *sr=s+(size_t)y*sp;
             uint16_t *dr=d+(size_t)(oy+y*n)*PANEL_PW+ox;
-            if (n == 2) {
+            if (n == 1) {
+                memcpy(dr, sr, (size_t)w * sizeof(*dr));
+            } else if (n == 2) {
                 /* Fast 2x: one 32-bit store per src pixel (two dup pixels at
                  * once) instead of two 16-bit stores. dr is 32-bit aligned
                  * (PANEL_PW, y*n, and ox=(PANEL_PW-w*2)/2 are all even). */
@@ -699,6 +701,9 @@ static uint16_t *aspect_frame_build(const void *src, int w, int h, int pitch_byt
     }
     dw = (dw + 1) & ~1; /* odd source widths can wedge this driver's scaler */
     if (dw < 2 || dh < 1 || dw > PANEL_PW || dh > PANEL_PH) return NULL;
+
+    /* Let the caller stage the original pixels when there is no reshape. */
+    if (dw == w && dh == h) return NULL;
 
     uint16_t *dst = stage_next(STAGE_DIRECT, NULL);
     if (!dst) return NULL;
