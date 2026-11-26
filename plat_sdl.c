@@ -1275,6 +1275,9 @@ static int sf3000_audio_driver_start(int clean_cycle)
 		int rc = -1;
 		for (int try = 0; try < 20; try++) {
 			rc = sf3000_sound_driver_init(NULL, SAMPLE_RATE, 2);
+			if (try == 0 || (rc >= 0 && try > 0))
+				fprintf(stderr, "PicoArch audio init pass=%d attempt=%d rc=%d\n",
+				        pass + 1, try + 1, rc);
 			if (rc >= 0)
 				break;
 			usleep(100 * 1000);
@@ -1573,13 +1576,18 @@ static int plat_sound_init(void)
 	 * (the SF3500-class driver's handle is thread-local; see sf3000_audio_thread_fn).
 	 * Here we only dlopen/dlsym, set rates, and start that thread. */
 	if (!sf3000_sound_handle) {
-		sf3000_sound_handle = dlopen(sf3000_driver_path(), RTLD_LAZY);
-		if (!sf3000_sound_handle)   /* fall back to generic driver.so */
-			sf3000_sound_handle = dlopen("/mnt/sdcard/cubegm/driver.so", RTLD_LAZY);
+		const char *path = sf3000_driver_path();
+		sf3000_sound_handle = dlopen(path, RTLD_LAZY);
+		if (!sf3000_sound_handle) {
+			fprintf(stderr, "PicoArch audio driver %s failed: %s\n", path, dlerror());
+			path = "/mnt/sdcard/cubegm/driver.so";
+			sf3000_sound_handle = dlopen(path, RTLD_LAZY);
+		}
 		if (!sf3000_sound_handle) {
 			PA_ERROR("SF3000: Failed to load driver.so for audio: %s\n", dlerror());
 			return -1;
 		}
+		fprintf(stderr, "PicoArch audio driver: %s\n", path);
 
 		sf3000_sound_driver_init = dlsym(sf3000_sound_handle, "sound_driver_init");
 		sf3000_sound_driver_playframe = dlsym(sf3000_sound_handle, "sound_driver_playframe");
@@ -2336,6 +2344,7 @@ enum { TF_DEV_SF3000 = 0, TF_DEV_R36SX = 1, TF_DEV_SF3500 = 2, TF_DEV_GB350 = 3 
 static int g_dev_id = -1;       /* -1 = undetected */
 static int g_dev_r36sx = -1;    /* derived: 1 if R36SX (the fb-write device) */
 static int g_dev_w = 854, g_dev_h = 480, g_dev_scale = 150;
+static char g_dev_driver[128];
 
 /* Recursively scan /proc/device-tree for the R36SX panel node (r63311), without
  * forking — popen/fork inside the emulator process can disturb later dynarec
@@ -2367,7 +2376,7 @@ static int tf_id_from_name(const char *n) {
     return -1;
 }
 
-/* Read TF_DEVICE / TF_PANEL_W / TF_PANEL_H / TF_UI_SCALE from the boot env file.
+/* Read the device, driver and geometry overrides from the boot env file.
  * Returns the device id (or -1 if the file is missing / has no usable TF_DEVICE).
  * Geometry lines are optional overrides applied to the w/h/scale outputs. */
 static int tf_read_env_file(int *w, int *h, int *scale) {
@@ -2385,6 +2394,7 @@ static int tf_read_env_file(int *w, int *h, int *scale) {
         else if (!strcmp(key, "TF_PANEL_W"))  { int v = atoi(val); if (v > 0) *w = v; }
         else if (!strcmp(key, "TF_PANEL_H"))  { int v = atoi(val); if (v > 0) *h = v; }
         else if (!strcmp(key, "TF_UI_SCALE")) { int v = atoi(val); if (v > 0) *scale = v; }
+        else if (!strcmp(key, "TF_DRIVER") && nl) snprintf(g_dev_driver, sizeof g_dev_driver, "%s", val);
     }
     fclose(f);
     return id;
@@ -2448,6 +2458,7 @@ const char *sf3000_driver_path(void) {
     const char *override = getenv("PICOARCH_DRIVER");
     if (override && *override) return override; /* QEMU/profiling driver shim */
     sf3000_detect_device();
+    if (g_dev_driver[0] && access(g_dev_driver, R_OK) == 0) return g_dev_driver;
     switch (g_dev_id) {
     case TF_DEV_R36SX:  return "/mnt/sdcard/cubegm/driver_r36sx.so";
     case TF_DEV_SF3500: return "/mnt/sdcard/cubegm/driver_sf3500.so"; /* decrypted, real driver */
