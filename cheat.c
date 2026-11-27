@@ -1,4 +1,5 @@
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,39 +10,68 @@
 #define MAX_DESC_LEN 27
 #define MAX_LINE_LEN 52
 #define MAX_LINES 3
+#define MAX_CHEATS 65536
 
-static size_t parse_count(FILE *file) {
-	size_t count = 0;
-	fscanf(file, " cheats = %lu\n", (unsigned long *)&count);
-	return count;
+static const char *skip_space(const char *ptr) {
+	while (isspace((unsigned char)*ptr))
+		++ptr;
+	return ptr;
 }
 
-static const char *find_val(const char *start) {
-	start--;
-	while(!isspace(*++start))
-		;
+static size_t parse_count(FILE *file) {
+	char line[512];
+	while (fgets(line, sizeof(line), file)) {
+		const char *ptr = line;
+		if (!strncmp(ptr, "\xef\xbb\xbf", 3))
+			ptr += 3;
+		ptr = skip_space(ptr);
+		if (!*ptr || *ptr == '#' || *ptr == ';')
+			continue;
+		if (strncmp(ptr, "cheats", 6))
+			return 0;
+		ptr = skip_space(ptr + 6);
+		if (*ptr != '=')
+			return 0;
+		ptr = skip_space(ptr + 1);
 
-	while(isspace(*++start))
-		;
-
-	if (*start != '=')
-		return NULL;
-
-	while(isspace(*++start))
-		;
-
-	return start;
+		int quoted = *ptr == '"';
+		if (quoted)
+			++ptr;
+		if (!isdigit((unsigned char)*ptr))
+			return 0;
+		char *end;
+		errno = 0;
+		unsigned long count = strtoul(ptr, &end, 10);
+		if (errno || count > MAX_CHEATS || (quoted && *end++ != '"'))
+			return 0;
+		const char *tail = skip_space(end);
+		return !*tail || *tail == '#' || *tail == ';' ? count : 0;
+	}
+	return 0;
 }
 
 static int parse_bool(const char *ptr, int *out) {
+	int quoted = *ptr == '"';
+	if (quoted)
+		++ptr;
+	const char *end;
+	int value;
 	if (!strncasecmp(ptr, "true", 4)) {
-		*out = 1;
+		value = 1;
+		end = ptr + 4;
 	} else if (!strncasecmp(ptr, "false", 5)) {
-		*out = 0;
+		value = 0;
+		end = ptr + 5;
 	} else {
 		return -1;
 	}
 
+	if (quoted && *end++ != '"')
+		return -1;
+	const char *tail = skip_space(end);
+	if (*tail && *tail != '#' && *tail != ';')
+		return -1;
+	*out = value;
 	return 0;
 }
 
@@ -87,25 +117,29 @@ static int parse_cheats(struct cheats *cheats, FILE *file) {
 			break;
 		}
 
-		if (line[strlen(line) - 1] != '\n' && !feof(file)) {
+		if (!strchr(line, '\n') && !feof(file)) {
+			int ch;
+			while ((ch = fgetc(file)) != '\n' && ch != EOF) {}
 			PA_WARN("Cheat line too long\n");
 			continue;
 		}
 
-		if ((ptr = strstr(line, "cheat"))) {
-			int index = -1;
-			struct cheat *cheat;
-			size_t len;
-			sscanf(ptr, "cheat%d", &index);
-
+		ptr = skip_space(line);
+		if (!strncmp(ptr, "cheat", 5) && isdigit((unsigned char)ptr[5])) {
+			char *field;
+			unsigned long index = strtoul(ptr + 5, &field, 10);
 			if (index >= cheats->count)
 				continue;
-			cheat = &cheats->cheats[index];
+			struct cheat *cheat = &cheats->cheats[index];
+			const char *equals = strchr(field, '=');
+			if (!equals)
+				continue;
+			ptr = skip_space(equals + 1);
+			size_t len;
 
-			if (strstr(ptr, "_desc")) {
-				ptr = find_val(ptr);
+			if (!strncmp(field, "_desc", 5) && skip_space(field + 5) == equals) {
 				if (!ptr || parse_string(ptr, buf, sizeof(buf))) {
-					PA_WARN("Couldn't parse cheat %d description\n", index);
+					PA_WARN("Couldn't parse cheat %lu description\n", index);
 					continue;
 				}
 
@@ -113,6 +147,9 @@ static int parse_cheats(struct cheats *cheats, FILE *file) {
 				if (len == 0)
 					continue;
 
+				free((char *)cheat->name);
+				free((char *)cheat->info);
+				cheat->info = NULL;
 				cheat->name = calloc(len+1, sizeof(char));
 				if (!cheat->name)
 					goto finish;
@@ -128,10 +165,9 @@ static int parse_cheats(struct cheats *cheats, FILE *file) {
 					strncpy((char *)cheat->info, buf, len);
 					string_wrap((char *)cheat->info, MAX_LINE_LEN, MAX_LINES);
 				}
-			} else if (strstr(ptr, "_code")) {
-				ptr = find_val(ptr);
+			} else if (!strncmp(field, "_code", 5) && skip_space(field + 5) == equals) {
 				if (!ptr || parse_string(ptr, buf, sizeof(buf))) {
-					PA_WARN("Couldn't parse cheat %d code\n", index);
+					PA_WARN("Couldn't parse cheat %lu code\n", index);
 					continue;
 				}
 
@@ -139,15 +175,15 @@ static int parse_cheats(struct cheats *cheats, FILE *file) {
 				if (len == 0)
 					continue;
 
+				free((char *)cheat->code);
 				cheat->code = calloc(len+1, sizeof(char));
 				if (!cheat->code)
 					goto finish;
 
 				strncpy((char *)cheat->code, buf, len);
-			} else if (strstr(ptr, "_enable")) {
-				ptr = find_val(ptr);
+			} else if (!strncmp(field, "_enable", 7) && skip_space(field + 7) == equals) {
 				if (!ptr || parse_bool(ptr, &cheat->enabled)) {
-					PA_WARN("Couldn't parse cheat %d enabled\n", index);
+					PA_WARN("Couldn't parse cheat %lu enabled\n", index);
 					continue;
 				}
 			}
@@ -192,7 +228,23 @@ struct cheats *cheats_load(const char *filename) {
 		goto finish;
 	}
 
-	success = 1;
+	/* Each menu row needs a label and a code. Skip unsupported or incomplete
+	 * entries so they cannot truncate the menu or send a NULL cheat to a core. */
+	size_t valid = 0;
+	for (size_t i = 0; i < cheats->count; i++) {
+		struct cheat *cheat = &cheats->cheats[i];
+		if (cheat->name && cheat->code) {
+			if (valid != i)
+				cheats->cheats[valid] = *cheat;
+			++valid;
+		} else {
+			free((char *)cheat->name);
+			free((char *)cheat->info);
+			free((char *)cheat->code);
+		}
+	}
+	cheats->count = valid;
+	success = valid != 0;
 finish:
 
 	if (!success) {
@@ -208,7 +260,7 @@ finish:
 
 void cheats_free(struct cheats *cheats) {
 	size_t i;
-	if (cheats) {
+	if (cheats && cheats->cheats) {
 		for (i = 0; i < cheats->count; i++) {
 			struct cheat *cheat = &cheats->cheats[i];
 			if (cheat) {
