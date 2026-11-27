@@ -1190,11 +1190,6 @@ int main(int argc, char **argv) {
 #endif
 
 	long play_start = playtime_mono();   /* for local play-time stats */
-#ifdef PLATFORM_SF3000
-	/* Castaway can leave the LCD unlit after its initial video setup. */
-	const int castaway_backlight = strcmp(core_name, "castaway") == 0;
-	long next_backlight_refresh = play_start;
-#endif
 
 	do {
 		count_fps();
@@ -1223,14 +1218,6 @@ int main(int argc, char **argv) {
 		if (!should_quit)
 			plat_video_flip();
 #ifdef PLATFORM_SF3000
-		if (castaway_backlight && !should_quit) {
-			long now = playtime_mono();
-			if (now >= next_backlight_refresh) {
-				/* Level 17 maps to the known-working raw value of 40. */
-				apply_brightness(g_brightness >= 0 ? g_brightness : 17);
-				next_backlight_refresh = now + 1;
-			}
-		}
 		/* Pace once per EMULATED frame (not per present) — frameskipping cores
 		 * (mame2000) otherwise run their skipped frames unpaced -> too fast. */
 		if (!g_is_frogui) {
