@@ -72,7 +72,7 @@ else ifeq ($(platform), miyoomini)
 	MMENU=1
 	PATCH=patch
 else ifeq ($(platform), sf3000)
-	OBJS += plat_sf3000.o hwdisp.o
+	OBJS += plat_sf3000.o hwdisp.o game_display.o
 	CFLAGS += -mips32r2 -march=mips32r2 -mtune=24kc -mfp32 -mhard-float -DCONTENT_DIR='"/mnt/SDCARD/Roms"' -DUSE_C_SCALER -DPLATFORM_SF3000
 	# Panel geometry is detected at runtime (SF3000 854x480 / R36SX 640x480) —
 	# see sf3000_detect_device() in plat_sdl.c. No compile-time panel defines.
@@ -136,9 +136,12 @@ clean-libpicofe:
 plat_miyoomini.o: plat_sdl.c
 plat_trimui.o: plat_sdl.c
 plat_linux.o: plat_sdl.c
-plat_sf3000.o: plat_sdl.c
+plat_sf3000.o: plat_sdl.c hwdisp.h game_display.h
 
-hwdisp.o: hwdisp.c hwdisp.h
+hwdisp.o: hwdisp.c hwdisp.h game_display.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+game_display.o: game_display.c game_display.h scale.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 i18n.o: ../FrogUI/common/i18n.c ../FrogUI/common/i18n.h

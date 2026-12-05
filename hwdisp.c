@@ -10,6 +10,7 @@
  * black pillar-bars so driver's stretch becomes uniform. */
 
 #include "hwdisp.h"
+#include "game_display.h"
 
 #include <stdio.h>
 #include <stdarg.h>
@@ -257,58 +258,8 @@ static void hwdisp_raw_viewport(int src_w, int src_h, int pitch) {
 }
 
 static int hwdisp_driver_present(void *src, int w, int h, int pitch) {
-    extern int sf3000_is_r36sx(void);
-    volatile unsigned int *dbg_ctx = (p_g_render && *p_g_render) ?
-        (volatile unsigned int *)*p_g_render : NULL;
-    /* With the guarded canvas patch enabled, preserve the driver's menu
-     * envelope (320x240 is composed through its fixed 640x480 canvas), but
-     * program game-sized frames before signalling the render thread. */
-    if (access("/mnt/sdcard/hcge_canvas_patch.flag", F_OK) == 0 &&
-        p_g_render && *p_g_render && !sf3000_is_r36sx()) {
-        int ow = 854, oh = 480;
-        if ((w == 320 && h == 240) || (w == 854 && h == 480)) { ow = 640; oh = 480; }
-        if (g_panel_scale == 0) {
-            int n = 854 / w, ny = 480 / h;
-            if (ny < n) n = ny;
-            if (n < 1) n = 1;
-            ow = w * n; oh = h * n;
-        } else if (g_panel_scale == 1 && g_aspect_num > 0 && g_aspect_den > 0) {
-            ow = (480*g_aspect_num + g_aspect_den/2)/g_aspect_den;
-            if (ow < 1) ow = 1;
-            if (ow > 854) ow = 854;
-        }
-        volatile unsigned int *ctx = (volatile unsigned int *)*p_g_render;
-        ctx[0x3294/4] = (unsigned int)ow; ctx[0x3290/4] = (unsigned int)oh;
-        DBG("DBG experimental viewport-pre: src=%dx%d dst=%dx%d\n", w, h, ow, oh);
-    }
-    /* Let disp_frame perform any required HCGE initialization first. */
     hwdisp_raw_viewport(w, h, pitch);
-    int rv = p_disp(src, w, h, pitch);
-    /* disp_frame may restore the stock scaler tuple during initialization;
-     * apply the requested HCFB tuple after it, for the following frame. */
-    /* HCFB writes are intentionally disabled: the ioctl accepts the tuple but
-     * the current orientation hypothesis squishes both menu and game output.
-     * Keep the probe/logging active until the portrait tuple is verified. */
-    /* The private driver rewrites the canvas during disp_frame().  Update the
-     * live canvas after that write so the following frame uses the requested
-     * hardware viewport. This is guarded by the existing diagnostic marker. */
-    if (dbg_ctx && !sf3000_is_r36sx() &&
-        access("/mnt/sdcard/hcge_canvas_patch.flag", F_OK) == 0) {
-        unsigned ow = 854, oh = 480;
-        if (g_panel_scale == 0) {
-            int n = 854 / w, ny = 480 / h;
-            if (ny < n) n = ny;
-            if (n < 1) n = 1;
-            ow = (unsigned)(w * n); oh = (unsigned)(h * n);
-        } else if (g_panel_scale == 1 && g_aspect_num > 0 && g_aspect_den > 0) {
-            ow = (unsigned)((480 * g_aspect_num + g_aspect_den / 2) / g_aspect_den);
-            if (ow < 1) ow = 1;
-            if (ow > 854) ow = 854;
-        }
-        dbg_ctx[0x3294/4] = ow;
-        dbg_ctx[0x3290/4] = oh;
-    }
-    return rv;
+    return p_disp(src, w, h, pitch);
 }
 
 int hwdisp_native_game_surface(void) { return g_native_game_surface; }
@@ -322,14 +273,8 @@ static void hwdisp_set_driver_fit(int fit, int force_log) {
     g_fs_state = arg;
     int live_old = -1, live_new = -1;
     if (p_g_render && *p_g_render) {
-        /* This is the driver's real context layout (verified against
-         * driver_sf3000.so fbdev_init/fb_paint_task). The render thread only
-         * consumes this copied field, not the global changed above. */
-        /* fbdev_video_aspect_ratio() stores the live render flag at
-         * context+0x32b0 (12976), as verified from driver_sf3000.so:
-         *   sw v1,12976(v0), where v0 is g_render. */
-        volatile unsigned int *live_fullscreen =
-            (volatile unsigned int *)((unsigned char *)*p_g_render + 0x32b0);
+        /* fbdev_init copies the global fullscreen setting into word 4 of g_render. */
+        volatile unsigned int *live_fullscreen = (volatile unsigned int *)*p_g_render + 4;
         live_old = (int)*live_fullscreen;
         *live_fullscreen = (unsigned int)!arg;
         live_new = (int)*live_fullscreen;
@@ -374,7 +319,8 @@ int hwdisp_init(void) {
     g_handle = dlopen(drv, RTLD_NOW | RTLD_GLOBAL);
     if (!g_handle) {
         DBG("DBG hwdisp: dlopen %s failed (%s), trying driver.so\n", drv, dlerror());
-        g_handle = dlopen("/mnt/sdcard/cubegm/driver.so", RTLD_NOW | RTLD_GLOBAL);
+        drv = "/mnt/sdcard/cubegm/driver.so";
+        g_handle = dlopen(drv, RTLD_NOW | RTLD_GLOBAL);
     }
     if (!g_handle) {
         fprintf(stderr, "hwdisp: dlopen failed: %s\n", dlerror());
@@ -406,7 +352,10 @@ int hwdisp_init(void) {
      * before the hardware scaler can preserve the requested ratio. */
     /* Install before video_drivers_init: it creates the paint thread and the
      * first HCGE submission can happen during initialization. */
-    hwdisp_install_hcge_state_hook();
+    extern int g_is_frogui;
+    extern int sf3000_is_gb350(void);
+    int legacy_display = g_is_frogui || sf3000_is_gb350();
+    if (legacy_display) hwdisp_install_hcge_state_hook();
     int rv = p_init();
     if (rv <= 0) {
         fprintf(stderr, "hwdisp: video_drivers_init returned %d\n", rv);
@@ -414,6 +363,8 @@ int hwdisp_init(void) {
         return -1;
     }
     g_active = 1;
+    const char *base = strrchr(drv, '/');
+    game_display_init(g_handle, !strcmp(base ? base + 1 : drv, "driver_r36sx27.so"));
     fprintf(stderr, "hwdisp: HW path active (init rv=%d g_render=%p ctx=%p)\n",
             rv, (void *)p_g_render, p_g_render ? *p_g_render : NULL);
 
@@ -428,7 +379,7 @@ int hwdisp_init(void) {
         DBG("DBG hwdisp: setmode=%p calling setmode(0,0)\n", (void*)p_setmode);
         if (p_setmode) { int sr = p_setmode(0, 0); DBG("DBG hwdisp: setmode(0,0) ret=%d\n", sr); }
     }
-    if (!sf3000_is_r36sx()) hwdisp_probe_hcfb_scale();
+    if (legacy_display && !sf3000_is_r36sx()) hwdisp_probe_hcfb_scale();
     g_sharpen = -1;   /* force re-apply on the next hwdisp_set_sharpen() */
     sf3000_dump_fb_state("hwdisp_init/post");
     return 0;
@@ -847,6 +798,26 @@ int hwdisp_present_direct(const void *src, int w, int h, int pitch_bytes) {
     return 1;
 }
 
+/* Keep the stock asynchronous presenter's input stable until its next paint. */
+static const void *stage_native(const void *src, int w, int h, int *pitch)
+{
+    static uint16_t *buffers[2];
+    static int next;
+    if (w > HW_W || h > HW_H) return src;
+    if (!buffers[next]) buffers[next] = malloc(HW_BUFSZ);
+    uint16_t *dst = buffers[next];
+    if (!dst) return src;
+    next ^= 1;
+    if (*pitch == w * 2) {
+        memcpy(dst, src, (size_t)*pitch * h);
+    } else {
+        for (int y = 0; y < h; ++y)
+            memcpy(dst + (size_t)y * w, (const char *)src + (size_t)y * *pitch, w * 2);
+    }
+    *pitch = w * 2;
+    return dst;
+}
+
 void hwdisp_present(const void *src, int w, int h, int pitch_bytes) {
     static int s_n = 0;
     int lg = (s_n < 8);
@@ -884,25 +855,8 @@ void hwdisp_present(const void *src, int w, int h, int pitch_bytes) {
     if (g_filter_nearest && lg)
         DBG("DBG present#%d: nearest requested; ignored on SF HCGE (HW-only)\n", s_n);
 
-    /* Unpadded presents must NOT hand the core's live framebuffer to
-     * disp_frame — its HCGE DMA reads the source asynchronously while the core
-     * renders the next frame into it (bus contention + engine re-sync = the
-     * "Full-screen lags" report; Aspect was accidentally immune because its
-     * pad step copies to staging). Ping-pong stage, like present_direct. */
-    static uint16_t *fs[2];
-    static int fsi;
-    const void *psrc = src;
     int ppitch = pitch_bytes;
-    /* Cover the driver's full source envelope, not only 640x480 game frames.
-     * FrogUI is 854x480 on SF3500; leaving that live buffer unstaged lets HCGE
-     * race the next menu redraw and eventually deliver SIGBUS. */
-    if (!fs[0]) { fs[0] = (uint16_t*)malloc(HW_BUFSZ); fs[1] = (uint16_t*)malloc(HW_BUFSZ); }
-    if (fs[0] && fs[1] && w <= HW_W && h <= HW_H) {
-        uint16_t *dst = fs[fsi]; fsi ^= 1;
-        for (int y = 0; y < h; y++)
-            memcpy(dst + (size_t)y*w, (const uint8_t*)src + (size_t)y*pitch_bytes, (size_t)w*2);
-        psrc = dst; ppitch = w*2;
-    }
+    const void *psrc = stage_native(src, w, h, &ppitch);
 
     /* HW (bilinear) path: pass through, optional aspect pad. */
     if (g_aspect_num <= 0 || g_aspect_den <= 0) {
@@ -1044,9 +998,29 @@ void hwdisp_present_integer(const void *src, int w, int h, int pitch_bytes) {
     p_disp(dst, env_w, env_h, env_w * 2);
 }
 
+static int game_stock_fit = -1;
+
+void hwdisp_present_game_stock(const void *src, int w, int h, int pitch, int fit)
+{
+    if (!g_active || !p_disp || !src || w < 1 || h < 1 || pitch / 2 < w) return;
+    if (game_stock_fit != fit) {
+        hwdisp_set_driver_fit(fit, 1);
+        game_stock_fit = fit;
+    }
+    src = stage_native(src, w, h, &pitch);
+    p_disp((void *)src, w, h, pitch);
+}
+
+void hwdisp_leave_game(void)
+{
+    game_display_leave();
+    g_sharpen = game_stock_fit = g_fs_state = g_fs_num = g_fs_den = -1;
+}
+
 void hwdisp_deinit(void) {
     extern void sf3000_dump_fb_state(const char *);
     if (!g_active) { DBG("DBG hwdisp_deinit: not active\n"); return; }
+    hwdisp_leave_game();
     sf3000_dump_fb_state("hwdisp_deinit/pre");
     /* Clear before teardown as well: the driver may still be scanning its
      * current buffer while p_deinit switches routing back to fb0. */

@@ -11,7 +11,7 @@
 #include "util.h"
 
 #ifdef PLATFORM_SF3000
-extern int sf3000_is_r36sx(void);
+extern int sf3000_is_gb350(void);
 #endif
 
 static int drew_alt_bg = 0;
@@ -718,12 +718,11 @@ static const char h_optimize_text[]        =
 
 static const char *men_aspect_ratio[] = {
 	"Integer", "Native", "4:3", "16:9", "3:2", "5:4", "8:7", "16:10", "Fill", NULL };
-/* SF3000/SF3500 expose only the hardware-supported modes (used by
- * menu_loop_video_prep when the running device is not R36SX). */
+/* GB350 keeps its original compact menu. */
 static const char *men_aspect_ratio_sf[] = { "Integer", "Native", "Fill", NULL };
 
 static const char h_aspect_ratio[] =
-	"Integer: exact pixel multiples (sharpest).\n"
+	"Integer: whole-number enlargement when it fits.\n"
 	"Native: the ratio the core reports. Then forced ratios,\n"
 	"and Fill: stretch to the whole screen.";
 static const char *men_scale_filter[] = { "Nearest", "Bilinear", "Sharp", NULL};
@@ -778,9 +777,8 @@ static void menu_loop_video_prep(void) {
 	/* Keep the live pmem reload from restoring the previous value while the
 	 * Volume slider is being edited. */
 	sf3000_apply_snd_gain();
-	/* SF3000/SF3500 expose only the hardware-supported Native and Fill modes.
-	 * R36SX keeps the complete aspect list on its separate display path. */
-	if (!sf3000_is_r36sx()) {
+	/* R36SX and SF-class game viewports use the persistent aspect IDs directly. */
+	if (sf3000_is_gb350()) {
 		if (aspect_ratio_mode == 8) aspect_ratio_mode = 2; /* Fill -> compact index */
 		else if (aspect_ratio_mode > 2) aspect_ratio_mode = 1; /* unsupported forced ratio -> Native */
 		e_menu_video_options[4].data = men_aspect_ratio_sf;
@@ -791,12 +789,17 @@ static void menu_loop_video_prep(void) {
 	/* Filter is owned by FrogUI settings. The old scale-size/effects entries are
 	 * intentionally removed from this menu; do not call me_enable() for their
 	 * IDs, since me_id2offset() falls back to entry 0 and disables Show FPS. */
+#ifdef PLATFORM_SF3000
+	me_enable(e_menu_video_options, MA_VID_FILTER, sf3000_is_gb350());
+	me_enable(e_menu_video_options, MA_VID_SHARPNESS,
+	          !sf3000_is_gb350() || scale_filter != SCALE_FILTER_NEAREST);
+#else
 	me_enable(e_menu_video_options, MA_VID_FILTER, true);
 	/* Sharpness is a HW post-process for the hardware scale (Bilinear + Sharp);
 	 * true Nearest is already sharp (and SW), so hide it there. */
 	me_enable(e_menu_video_options, MA_VID_SHARPNESS,
 	          scale_filter != SCALE_FILTER_NEAREST);
-	/* Screen-size/effects entries are no longer present in this compact menu. */
+#endif
 }
 
 static int menu_loop_video_options(int id, int keys)
@@ -806,7 +809,7 @@ static int menu_loop_video_options(int id, int keys)
 
 	me_loop_d(e_menu_video_options, &sel, menu_loop_video_prep, NULL);
 	#ifdef PLATFORM_SF3000
-	if (!sf3000_is_r36sx() && aspect_ratio_mode == 2) aspect_ratio_mode = 8;
+	if (sf3000_is_gb350() && aspect_ratio_mode == 2) aspect_ratio_mode = 8;
 	#endif
 	scale_update_scaler();
 

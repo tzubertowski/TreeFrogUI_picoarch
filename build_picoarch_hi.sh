@@ -25,7 +25,7 @@ DEFINES=(
 LDFLAGS="$CFLAGS -L$SYSROOT/usr/lib -lc -ldl -lgcc -lm -lSDL -lpng16 -lz -Wl,--gc-sections -lpthread -s"
 LDFLAGS="$LDFLAGS -Wl,-Ttext-segment=0x20000000"
 
-OBJS="libpicofe/input.o libpicofe/in_sdl.o libpicofe/linux/in_evdev.o libpicofe/linux/plat.o libpicofe/fonts.o libpicofe/readpng.o libpicofe/config_file.o cheat.o config.o content.o core.o menu.o menu_font.o i18n.o main.o options.o overrides.o patch.o scale.o scaler_neon.o unzip.o util.o frogui_settings.o plat_sf3000.o hwdisp.o"
+OBJS="libpicofe/input.o libpicofe/in_sdl.o libpicofe/linux/in_evdev.o libpicofe/linux/plat.o libpicofe/fonts.o libpicofe/readpng.o libpicofe/config_file.o cheat.o config.o content.o core.o menu.o menu_font.o i18n.o main.o options.o overrides.o patch.o scale.o scaler_neon.o unzip.o util.o frogui_settings.o plat_sf3000.o hwdisp.o game_display.o"
 
 cd $HOME/sf3000-work/picoarch
 
@@ -38,6 +38,8 @@ $CC $CFLAGS "${DEFINES[@]}" -c -o i18n.o ../FrogUI/common/i18n.c
 
 $CC $CFLAGS "${DEFINES[@]}" -c -o plat_sf3000.o plat_sf3000.c
 $CC $CFLAGS "${DEFINES[@]}" -c -o hwdisp.o hwdisp.c
+
+$CC $CFLAGS "${DEFINES[@]}" -c -o game_display.o game_display.c
 
 $CC $OBJS $LDFLAGS -o picoarch_hi
 

@@ -50,6 +50,10 @@ void hwdisp_set_panel_scale(int mode);
  * one output pixel because the 854-wide panel is not divisible by 2 or 3. */
 void hwdisp_present_integer(const void *src, int w, int h, int pitch_bytes);
 
+/* Stock hardware fallback, takes a native game raster. */
+void hwdisp_present_game_stock(const void *src, int w, int h, int pitch, int fit);
+void hwdisp_leave_game(void);
+
 /* Cleanup. Safe to call even if init failed. */
 /* Edge-sharpen 0-10 via the driver's DIS enhance (whole panel). Cheap, HW. */
 void hwdisp_set_sharpen(int level);

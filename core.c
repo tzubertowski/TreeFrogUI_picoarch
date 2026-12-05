@@ -389,8 +389,33 @@ static bool pa_set_rumble_state(unsigned port, enum retro_rumble_effect effect, 
 	return true;
 }
 
+#ifdef PLATFORM_SF3000
+extern int g_is_frogui;
+extern int sf3000_is_gb350(void);
+
+static int game_geometry(const struct retro_game_geometry *geometry)
+{
+    if (!geometry || !geometry->base_width || !geometry->base_height)
+        return 0;
+    aspect_ratio = geometry->aspect_ratio > 0 ? geometry->aspect_ratio :
+                   (double)geometry->base_width / geometry->base_height;
+    return 1;
+}
+#endif
+
 static bool pa_environment(unsigned cmd, void *data) {
 	switch(cmd) {
+#ifdef PLATFORM_SF3000
+    case RETRO_ENVIRONMENT_SET_GEOMETRY:
+        return !g_is_frogui && !sf3000_is_gb350() && game_geometry(data);
+    case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO: {
+        const struct retro_system_av_info *av = data;
+        /* Timing changes also require audio reinitialization. */
+        return !g_is_frogui && !sf3000_is_gb350() && av &&
+               av->timing.sample_rate == sample_rate && av->timing.fps == frame_rate &&
+               game_geometry(&av->geometry);
+    }
+#endif
 	case RETRO_ENVIRONMENT_GET_OVERSCAN: { /* 2 */
 		bool *out = (bool *)data;
 		if (out)
@@ -929,6 +954,9 @@ int core_load_content(struct content *content) {
 	sample_rate = av_info.timing.sample_rate;
 	frame_rate = av_info.timing.fps;
 	aspect_ratio = av_info.geometry.aspect_ratio;
+#ifdef PLATFORM_SF3000
+    if (!g_is_frogui && !sf3000_is_gb350()) game_geometry(&av_info.geometry);
+#endif
 	plat_reinit();
 
 #ifdef MMENU

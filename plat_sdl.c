@@ -29,6 +29,7 @@ static SDL_Surface* screen;
 #include <sys/shm.h>
 #include <string.h>
 #include "hwdisp.h"
+#include "game_display.h"
 #include "frogui_settings.h"
 
 int sf3000_use_hwdisp = 0;
@@ -232,9 +233,12 @@ static size_t sf3000_fb_size = 0;
 
 // Forward declarations
 int sf3000_fb_init(void);
-void sf3000_fb_blit(const void *src, int width, int height, int pitch);
+static void sf3000_fb_blit(const void *src, int width, int height, int pitch, int gameplay);
 void sf3000_fb_finish(void);
 int sf3000_is_r36sx(void);
+int sf3000_is_gb350(void);
+int sf3000_panel_w(void);
+int sf3000_panel_h(void);
 static void sf3000_text_native(int px, int py, const char *text, uint32_t color, int page_y_offset);
 
 #endif
@@ -703,8 +707,7 @@ static void *fb_flip(void)
 #ifdef PLATFORM_SF3000
 	/* Only blit during menu — game blits directly in plat_video_process */
 	if (screen && g_menuscreen_ptr) {
-		extern void sf3000_fb_blit(const void *, int, int, int);
-		sf3000_fb_blit(screen->pixels, screen->w, screen->h, screen->pitch);
+		sf3000_fb_blit(screen->pixels, screen->w, screen->h, screen->pitch, 0);
 
 	}
 	return screen ? screen->pixels : NULL;
@@ -920,6 +923,9 @@ void* plat_clean_screen(void) {
 }
 
 void plat_video_process(const void *data, unsigned width, unsigned height, size_t pitch) {
+#ifdef PLATFORM_SF3000
+	extern int g_is_frogui;
+#endif
 	if (!data) return;
 	framebuffer = data;
 	#ifdef PLATFORM_SF3000
@@ -947,7 +953,7 @@ void plat_video_process(const void *data, unsigned width, unsigned height, size_
 	if (current_pixel_format != RETRO_PIXEL_FORMAT_XRGB8888) {
 		/* RGB565 / 0RGB1555: blit directly to fb0 (pitch may be wider than width*2). */
 		static unsigned pixel_probe_n;
-		if (width == 640 && height == 480 && pixel_probe_n < 4) {
+		if (g_is_frogui && width == 640 && height == 480 && pixel_probe_n < 4) {
 			const uint16_t *pixels = (const uint16_t *)data;
 			size_t stride = pitch / sizeof(uint16_t);
 			int min_x = 640, min_y = 480, max_x = -1, max_y = -1;
@@ -975,7 +981,7 @@ void plat_video_process(const void *data, unsigned width, unsigned height, size_
 		g_last565_h = (int)height; g_last565_pitch = (int)pitch;
 		SDL_UnlockSurface(screen);
 		video_update_msg();
-		sf3000_fb_blit(data, (int)width, (int)height, (int)pitch);
+		sf3000_fb_blit(data, (int)width, (int)height, (int)pitch, !g_is_frogui);
 		return;
 	}
 
@@ -1015,7 +1021,7 @@ void plat_video_process(const void *data, unsigned width, unsigned height, size_
 		SDL_UnlockSurface(screen);
 		video_update_msg();
 		if (conv_buf)
-			sf3000_fb_blit(conv_buf, (int)width, (int)height, (int)width * 2);
+			sf3000_fb_blit(conv_buf, (int)width, (int)height, (int)width * 2, !g_is_frogui);
 		return;
 	}
 #endif
@@ -1883,6 +1889,8 @@ int plat_init(void)
        (frogui_settings.h) - no duplicated FrogUI parsing here. */
     extern int g_is_frogui;
     if (g_is_frogui) {
+        if (!sf3000_is_gb350())
+            game_display_restore_launcher(sf3000_panel_w(), sf3000_panel_h());
         int launcher_audio = frogui_setting_is("menu_sounds", "on");
         if (launcher_audio) {
             if (plat_sound_init() == 0) {
@@ -2510,26 +2518,7 @@ static double sf3000_content_aspect(void) {
     if (d->num > 0) return (double)d->num / d->den;
     return (aspect_ratio > 0.1) ? aspect_ratio : 4.0 / 3.0;   /* Native */
 }
-static int sf3000_aspect_forced(void) {
-    int m = (aspect_ratio_mode >= 0 && aspect_ratio_mode < ASPECT_N) ? aspect_ratio_mode : 1;
-    return aspect_defs[m].num > 0;
-}
-
-/* Preserve a forced ratio by reshaping only the small core frame; the stock
- * driver still performs the expensive enlargement to the panel in hardware. */
-static void sf3000_hw_present_frame(const void *src, int w, int h, int pitch,
-                                    int game_frame) {
-    /* SF3000/SF3500 use the historical full-panel integer canvas because
-     * their driver does not reliably honor viewport-only integer scaling.
-     * R36SX keeps its separate direct framebuffer path. */
-    /* The 854x480 integer canvas is specific to SF3000/SF3500.  GB350 is a
-     * 640x480 panel and must remain on its normal R36-style presentation path. */
-    if (game_frame && scale_size == SCALE_SIZE_NONE &&
-        !sf3000_is_r36sx() && !sf3000_is_gb350()) {
-        hwdisp_present_integer(src, w, h, pitch);
-        return;
-    }
-
+static void sf3000_hw_present_frame(const void *src, int w, int h, int pitch) {
     if (!(sf3000_is_r36sx() && hwdisp_present_direct(src, w, h, pitch)))
         hwdisp_present(src, w, h, pitch);
 }
@@ -2573,18 +2562,20 @@ static void sf3000_screenshot(const void *src, int w, int h, int pitch) {
     fprintf(stderr, "screenshot saved: %s\n", path);
 }
 
-void sf3000_fb_blit(const void *src, int width, int height, int pitch) {
-    sf3000_apply_aspect();   /* merged Aspect-ratio control drives scale_size */
-    /* Oversized frames use a panel canvas. Normal game frames go directly
-     * through the HCGE driver; SF3000's small-frame surface is patched to the
-     * native 854x480 geometry during hwdisp_init, so no full-panel software
-     * scaling is performed here. */
+static void sf3000_fb_blit(const void *src, int width, int height, int pitch, int gameplay) {
+    static int was_game;
+    int hw_game = gameplay && !sf3000_is_gb350();
+    if (was_game && !hw_game) hwdisp_leave_game();
+    was_game = hw_game;
+    if (gameplay) sf3000_apply_aspect();
+    const enum scale_size frame_scale = gameplay ? scale_size : SCALE_SIZE_ASPECT;
+    /* Legacy UI/GB350 presentation retains its panel-sized canvas. */
     /* STICKY: once one frame composes, compose every later frame too. Cores
      * that zoom (G&W Multi Screen alternates full view 606x748 <-> zoomed
      * 343x193) otherwise flap the frame size, and each size change makes the
      * driver re-init its geometry (hcge_driver_init churn) — which wedges it. */
     static int compose_sticky = 0;
-    if ((compose_sticky || width > 640 || height > 480) &&
+    if (!hw_game && (compose_sticky || width > 640 || height > 480) &&
         !(width == PANEL_W && height == PANEL_H)) {
         {
             extern void dbg_log(const char *fmt, ...);
@@ -2599,8 +2590,8 @@ void sf3000_fb_blit(const void *src, int width, int height, int pitch) {
         static uint16_t *fit_buf = NULL;
         static int fit_cap = 0;
         int dw = PANEL_W, dh = PANEL_H;
-        if (scale_size != SCALE_SIZE_FULL) {
-            double target_aspect = sf3000_content_aspect();
+        if (frame_scale != SCALE_SIZE_FULL) {
+            double target_aspect = gameplay ? sf3000_content_aspect() : (double)PANEL_W / PANEL_H;
             dw = (int)(PANEL_H * target_aspect + 0.5);
             if (dw > PANEL_W) {
                 dw = PANEL_W;
@@ -2670,7 +2661,7 @@ void sf3000_fb_blit(const void *src, int width, int height, int pitch) {
     }
     /* R36SX: pass the user's scale-size choice (integer/aspect/full) to the HW
      * present so disp_frame fills / aspect-fits / integer-scales accordingly. */
-    hwdisp_set_panel_scale((int)scale_size);
+    hwdisp_set_panel_scale((int)frame_scale);
     /* WARM-BOOT: hwdisp pre-init'd by sf3000_fb_init via marker file.
      * For FrogUI panel-size frames, force HW bilinear pass-through — only path
      * proven safe with panel-native input.  Cold-boot FrogUI takes SW path
@@ -2679,7 +2670,7 @@ void sf3000_fb_blit(const void *src, int width, int height, int pitch) {
      * scales, panel is landscape-native so no rotation needed). SF3000 composed
      * game frames and FrogUI use the driver's verified panel-size path; its
      * 270-degree rotation is handled inside driver.so. */
-    if (sf3000_is_r36sx() && src != screen->pixels &&
+    if (!hw_game && sf3000_is_r36sx() && src != screen->pixels &&
         width == PANEL_W && height == PANEL_H) {
         if (!sf3000_use_hwdisp && hwdisp_init() == 0) {
             sf3000_use_hwdisp = 1;
@@ -2707,7 +2698,10 @@ void sf3000_fb_blit(const void *src, int width, int height, int pitch) {
     }
 
 
-if (sf3000_use_hwdisp) {
+    /* The legacy fallback below resamples on the CPU. Only UI may use it
+     * on R36SX and SF-class boards. */
+    if (hw_game && !sf3000_use_hwdisp) return;
+    if (sf3000_use_hwdisp) {
         int game_frame = (src != screen->pixels);
         /* HW edge-sharpen: skip only for frames that actually take the pixel-exact
          * SW-nearest path (small game frames under Nearest). Panel-size frames
@@ -2717,7 +2711,7 @@ if (sf3000_use_hwdisp) {
          * The width/height test mirrors hwdisp's own `game` flag. Applied on change. */
         int frame_sw_nearest = (scale_filter == SCALE_FILTER_NEAREST) &&
                                !(width == PANEL_W && height == PANEL_H);
-        hwdisp_set_sharpen(frame_sw_nearest ? 0 : sf3000_sharpness);
+        hwdisp_set_sharpen(!hw_game && frame_sw_nearest ? 0 : sf3000_sharpness);
         /* Fast-forward: frame_limit paces emulation at (level+1)*60fps; here we
          * present only 1 of (level+1) frames so the display stays 60fps and the
          * game runs (level+1)x. frame_limit runs first (below) → paces every
@@ -2731,58 +2725,25 @@ if (sf3000_use_hwdisp) {
             int div = (g_ff_level == 3) ? 2 : (g_ff_level + 1);
             if ((++ff_ctr) % div) ff_skip = 1;
         }
-        int aspect = !game_frame || (scale_size != SCALE_SIZE_FULL);
-        /* Native portrait/vector frames must retain the core's envelope.
-         * Padding VecX 330x410 to the SF panel's 16:9 envelope produces
-         * 728x410, beyond disp_frame's 640px source-width limit: the driver
-         * rejects every frame and leaves a black screen. Forced modes have
-         * already reshaped the small frame; menus still use the panel aspect. */
-        if (game_frame && scale_size == SCALE_SIZE_ASPECT &&
-            sf3000_aspect_forced()) {
-            /* Forced ratios must reach the driver's aspect-pad stage.  The
-             * old code always passed the physical panel ratio here (16:9 on
-             * SF3000), so a requested 4:3/5:4/etc. was silently padded as the
-             * panel ratio and appeared to snap back toward the core's small
-             * native envelope (notably 8:7 NES output). */
-            int m = (aspect_ratio_mode >= 0 && aspect_ratio_mode < ASPECT_N) ? aspect_ratio_mode : 1;
-            hwdisp_set_target_aspect(aspect_defs[m].num, aspect_defs[m].den);
-        } else if (game_frame && scale_size == SCALE_SIZE_ASPECT &&
-                   !sf3000_aspect_forced()) {
-            double ar = (aspect_ratio > 0.1) ? aspect_ratio : (4.0 / 3.0);
-            int native_num = (int)(ar * 1000.0 + 0.5);
-            if (native_num < 1) native_num = 1;
-            hwdisp_set_target_aspect(native_num, 1000);
-        } else {
-            hwdisp_set_target_aspect(aspect ? PANEL_ASPECT_NUM : 0,
-                                     aspect ? PANEL_ASPECT_DEN : 0);
-        }
-        {
-            extern void dbg_log(const char *fmt, ...);
-            static int last_log_w = -1, last_log_h = -1, last_log_mode = -1;
-            static int last_log_aspect = -1, last_log_filter = -1;
-            if (width != last_log_w || height != last_log_h ||
-                scale_size != last_log_mode || aspect_ratio_mode != last_log_aspect ||
-                scale_filter != last_log_filter) {
-                dbg_log("DBG HW geometry: src=%dx%d game=%d scale=%d aspect_mode=%d forced=%d core_ar=%.4f requested_filter=%d effective_filter=%s\n",
-                        width, height, game_frame, (int)scale_size,
-                        aspect_ratio_mode, sf3000_aspect_forced(), aspect_ratio,
-                        scale_filter, sf3000_is_r36sx() ? "selected" : "hw-bilinear");
-                last_log_w = width; last_log_h = height; last_log_mode = scale_size;
-                last_log_aspect = aspect_ratio_mode; last_log_filter = scale_filter;
+        if (!hw_game) {
+            int fit = frame_scale != SCALE_SIZE_FULL;
+            int mode = aspect_ratio_mode;
+            if (!gameplay) {
+                hwdisp_set_target_aspect(PANEL_W, PANEL_H);
+            } else if (frame_scale == SCALE_SIZE_ASPECT) {
+                if (aspect_defs[mode].num) {
+                    hwdisp_set_target_aspect(aspect_defs[mode].num, aspect_defs[mode].den);
+                } else {
+                    double native = aspect_ratio > 0.1 ? aspect_ratio : 4.0 / 3.0;
+                    hwdisp_set_target_aspect((int)(native * 1000.0 + 0.5), 1000);
+                }
+            } else {
+                hwdisp_set_target_aspect(fit ? PANEL_ASPECT_NUM : 0, fit ? PANEL_ASPECT_DEN : 0);
             }
+            int filter = SCALE_FILTER_BILINEAR;
+            if (sf3000_is_r36sx()) filter = game_frame ? scale_filter : SCALE_FILTER_NEAREST;
+            hwdisp_set_filter(filter);
         }
-        /* Filter routing. The SW Nearest/Sharp paths are R36SX-only (present_direct
-         * + panel_build); SF-class presents through the driver's disp_frame HW
-         * scaler, where the SW-nearest upscale mis-sizes the frame - so SF-class
-         * stays on HW bilinear regardless of the setting.
-         *   R36SX game  → the chosen filter.
-         *   R36SX menu  → Nearest (320x240 → 640x480 is exact 2x = crisp UI).
-         *   SF-class    → always Bilinear (HW). */
-        int fmode;
-        if (!sf3000_is_r36sx())            fmode = SCALE_FILTER_BILINEAR;
-        else if (src != screen->pixels)    fmode = scale_filter;
-        else                               fmode = SCALE_FILTER_NEAREST;
-        hwdisp_set_filter(fmode);
 
         /* FPS / overlay text: render into a copy of src (RGB565), since src
          * itself is owned by the core and may be read-only. */
@@ -2841,12 +2802,28 @@ if (sf3000_use_hwdisp) {
                     }
                 }
                 if (ff_skip) return;    /* FF: drop this present to keep display 60fps */
-                /* R36SX: disp_frame hangs → direct fb0 write. SF3000: disp_frame. */
-                sf3000_hw_present_frame(compose_buf, width, height, width * 2, 1);
-                return;
+                if (!hw_game) {
+                    sf3000_hw_present_frame(compose_buf, width, height, width * 2);
+                    return;
+                }
+                src = compose_buf;
+                pitch = width * 2;
             }
         }
         if (ff_skip) return;    /* FF: drop this present to keep display 60fps */
+        if (hw_game) {
+            const struct aspect_def *mode = &aspect_defs[aspect_ratio_mode];
+            static int prev_mode = -1;
+            static double prev_native, target;
+            if (prev_mode != aspect_ratio_mode || prev_native != aspect_ratio) {
+                target = mode->num ? (double)mode->num / mode->den : aspect_ratio;
+                prev_mode = aspect_ratio_mode;
+                prev_native = aspect_ratio;
+            }
+            if (!game_display_present(src, width, height, pitch, scale_size, target, PANEL_W, PANEL_H))
+                hwdisp_present_game_stock(src, width, height, pitch, scale_size != SCALE_SIZE_FULL);
+            return;
+        }
         /* SF3500: the picoarch pause menu renders to the SDL surface (320x240) →
          * disp_frame tiles that odd size. Nearest-scale ONLY the menu surface up
          * to PANEL; game/FrogUI core frames keep their own HW scaling + aspect
@@ -2870,7 +2847,7 @@ if (sf3000_use_hwdisp) {
                 src = dst; width = PANEL_W; height = PANEL_H; pitch = PANEL_W * 2;
             }
         }
-        sf3000_hw_present_frame(src, width, height, pitch, game_frame);
+        sf3000_hw_present_frame(src, width, height, pitch);
         return;
     }
     /* Re-assert display controller → fb0 page.
@@ -2910,10 +2887,7 @@ if (sf3000_use_hwdisp) {
         }
     }
 
-    int current_scale = scale_size;
-    if (src == screen->pixels) {
-        current_scale = SCALE_SIZE_ASPECT; /* Force menu to not stretch */
-    }
+    int current_scale = frame_scale;
 
     int disp_w = PHYS_W;
     int disp_h = PHYS_H;
@@ -2923,7 +2897,7 @@ if (sf3000_use_hwdisp) {
          * transpose path used to read only the core-reported aspect_ratio,
          * which silently turned a requested 3:2/4:3 mode back into the NES
          * core's native envelope. */
-        double ar = sf3000_content_aspect();
+        double ar = gameplay ? sf3000_content_aspect() : (double)PANEL_W / PANEL_H;
         if (ar <= 0.1) ar = (double)gw / gh;
         disp_w = (int)(PHYS_H * ar + 0.5);
     } else if (current_scale == SCALE_SIZE_NONE) {

@@ -1,0 +1,294 @@
+/* Game-only RGB565 presentation. The display controller scales fb0 and
+ * positions it on the panel. The stock painter handles rotation and page flips. */
+#include "game_display.h"
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/fb.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <hcuapi/dis.h>
+#include <hcuapi/fb.h>
+
+extern void dbg_log(const char *fmt, ...);
+
+static int (*surface_init)(int, int, int);
+static void (*surface_deinit)(void);
+static void (*draw)(const void *, int, int, int, int, int);
+static void (*lock_video)(void), (*unlock_video)(void);
+static void (*driver_aspect)(int);
+
+static int fb = -1, active, unavailable, portrait, direct_scanout;
+static struct fb_var_screeninfo saved, scanout;
+static unsigned char *pages;
+static size_t map_size, stride;
+static int surface_w, surface_h;
+static struct dis_area output;
+static const char *failed_step;
+static int last_w, last_h, last_mode;
+static double last_aspect;
+
+void game_display_init(void *driver, int direct)
+{
+    surface_init = dlsym(driver, "fbdev_init");
+    surface_deinit = dlsym(driver, "fbdev_deinit");
+    draw = dlsym(driver, "fbdev_draw_frame");
+    lock_video = dlsym(driver, "video_driver_mutex_lock");
+    unlock_video = dlsym(driver, "video_driver_mutex_unlock");
+    driver_aspect = dlsym(driver, "fbdev_video_aspect_ratio");
+    unavailable = 0;
+    direct_scanout = direct;
+}
+
+/* Largest centered game rectangle. Oversized Integer uses aspect-fit when
+ * even a 1x source would clip. Calculated on geometry/option changes only. */
+static struct dis_area game_rect(int pw, int ph, int w, int h, int mode, double aspect)
+{
+    int dw = pw, dh = ph;
+    int n = pw / w < ph / h ? pw / w : ph / h;
+    if (mode == SCALE_SIZE_NONE && n > 0) {
+        dw = w * n;
+        dh = h * n;
+    } else if (mode != SCALE_SIZE_FULL) {
+        if (mode == SCALE_SIZE_NONE || !(aspect > 0))
+            aspect = (double)w / h;
+        if (aspect >= (double)pw / ph)
+            dh = (int)(pw / aspect + 0.5);
+        else
+            dw = (int)(ph * aspect + 0.5);
+        if (dh < 1) dh = 1;
+        if (dw < 1) dw = 1;
+    }
+    return (struct dis_area){ (pw - dw) / 2, (ph - dh) / 2, dw, dh };
+}
+
+static int lcd_output(int pw, int ph, struct dis_area *area)
+{
+    struct dis_screen_info info = { .distype = DIS_TYPE_HD };
+    int dis = open("/dev/dis", O_RDWR);
+    if (dis < 0) return -1;
+    int rc = ioctl(dis, DIS_GET_SCREEN_INFO, &info);
+    close(dis);
+    if (rc < 0) return -1;
+    /* HDMI has its own output policy, including overscan and origin. */
+    *area = info.area;
+    return !area->x && !area->y && ((area->w == pw && area->h == ph) ||
+                                     (area->w == ph && area->h == pw)) ? 0 : -1;
+}
+
+static void restore_ui_view(int fd, const struct fb_var_screeninfo *ui, const struct dis_area *panel)
+{
+    hcfb_lefttop_pos_t origin = {0, 0};
+    if (ioctl(fd, HCFBIOSET_SET_LEFTTOP_POS, &origin) < 0)
+        perror("Could not reset LCD framebuffer origin");
+    if (ui->bits_per_pixel == 16 && ui->xres && ui->xres <= UINT16_MAX &&
+        ui->yres && ui->yres <= UINT16_MAX) {
+        hcfb_scale_t full = {ui->xres, ui->yres, panel->w, panel->h};
+        if (ioctl(fd, HCFBIOSET_SCALE, &full) < 0)
+            perror("Could not restore LCD framebuffer scale");
+    }
+}
+
+void game_display_restore_launcher(int pw, int ph)
+{
+    struct dis_area area;
+    if (lcd_output(pw, ph, &area) < 0) return;
+    int fd = open("/dev/fb0", O_RDWR);
+    if (fd >= 0) {
+        struct fb_var_screeninfo ui = {0};
+        ioctl(fd, FBIOGET_VSCREENINFO, &ui);
+        restore_ui_view(fd, &ui, &area);
+        close(fd);
+    }
+}
+
+static int open_game(int pw, int ph)
+{
+    if (lcd_output(pw, ph, &output) < 0) return -1;
+    portrait = output.w == ph && output.h == pw;
+    if ((direct_scanout && portrait) || !surface_init || !surface_deinit || !draw || !lock_video ||
+        !unlock_video || !driver_aspect) return -1;
+    fb = open("/dev/fb0", O_RDWR);
+    if (fb < 0 || ioctl(fb, FBIOGET_VSCREENINFO, &saved) < 0) return -1;
+    if (!saved.xres || !saved.yres || saved.bits_per_pixel != 16) return -1;
+    lock_video();
+    surface_deinit(); /* joins the UI painter before changing its framebuffer */
+    unlock_video();
+    active = 1;
+    return 0;
+}
+
+static void unmap_pages(void)
+{
+    if (pages) munmap(pages, map_size);
+    pages = NULL;
+}
+
+static int set_surface(int w, int h)
+{
+    if (!direct_scanout) {
+        /* Keep the same canvas across zoom/resolution changes. Grow only if
+         * necessary, so a 606x748 / 343x193 game doesn't restart its painter. */
+        if (surface_w >= w && surface_h >= h) return 0;
+        int cw = surface_w > w ? surface_w : w;
+        int ch = surface_h > h ? surface_h : h;
+        if (cw < 640) cw = 640;
+        if (ch < 480) ch = 480;
+        cw = (cw + 1) & ~1;
+        struct fb_fix_screeninfo fix;
+        if (ioctl(fb, FBIOGET_FSCREENINFO, &fix) < 0 ||
+            (uint64_t)cw * ch * 2 * 3 > fix.smem_len) return -1;
+        lock_video();
+        driver_aspect(0); /* Let the stock painter fill its entire working surface. */
+        int rc = surface_init(cw, ch, 1);
+        unlock_video();
+        if (rc < 0) return -1;
+        surface_w = cw;
+        surface_h = ch;
+        return 0;
+    }
+
+    /* The R36SX safe driver disables HCGE. Scan native pixels from fb0
+     * and let the display controller do all resizing on this board. */
+    if (surface_w == w && surface_h == h) return 0;
+    unmap_pages();
+    scanout = saved;
+    scanout.xres = scanout.xres_virtual = w;
+    scanout.yres = h;
+    scanout.yres_virtual = 2 * h;
+    scanout.xoffset = scanout.yoffset = 0;
+    scanout.activate = FB_ACTIVATE_NOW;
+    struct fb_fix_screeninfo fix;
+    if (ioctl(fb, FBIOGET_FSCREENINFO, &fix) < 0 ||
+        (uint64_t)w * h * 4 > fix.smem_len ||
+        ioctl(fb, FBIOPUT_VSCREENINFO, &scanout) < 0 ||
+        ioctl(fb, FBIOGET_VSCREENINFO, &scanout) < 0 ||
+        ioctl(fb, FBIOGET_FSCREENINFO, &fix) < 0 ||
+        scanout.xres != (unsigned)w || scanout.yres != (unsigned)h ||
+        scanout.xoffset || scanout.yoffset || scanout.bits_per_pixel != 16 ||
+        scanout.red.offset != 11 || scanout.green.offset != 5 || scanout.blue.offset != 0 ||
+        scanout.red.length != 5 || scanout.green.length != 6 || scanout.blue.length != 5 ||
+        scanout.yres_virtual < 2u * h || fix.line_length < 2u * w ||
+        (uint64_t)fix.line_length * h * 2 > fix.smem_len) return -1;
+    stride = fix.line_length;
+    map_size = stride * h * 2;
+    /* The driver maps cached memory and flushes before DMA. Request an
+     * uncached game mapping so the scanout sees the copy immediately. */
+    if (ioctl(fb, HCFBIOSET_MMAP_CACHE, HCFB_MMAP_NO_CACHE) < 0) return -1;
+    void *p = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fb, 0);
+    if (p == MAP_FAILED) return -1;
+    pages = p;
+    surface_w = w;
+    surface_h = h;
+    return 0;
+}
+
+/* HCFB displays floor(origin * scaled / surface). Pick the source origin
+ * whose two visible borders differ least, including at integer zoom. */
+static unsigned centered_origin(unsigned panel, unsigned scaled, unsigned surface)
+{
+    unsigned gap = panel - scaled;
+    if (!gap) return 0;
+    unsigned upper = (((gap + 1) / 2) * surface + scaled - 1) / scaled;
+    unsigned before = (upper - 1) * scaled / surface;
+    unsigned after = upper * scaled / surface;
+    return before + after >= gap ? upper - 1 : upper;
+}
+
+static int set_view(int pw, int ph, int w, int h, int mode, double aspect)
+{
+    struct dis_area r = game_rect(pw, ph, w, h, mode, aspect);
+    hcfb_scale_t scale = { surface_w, surface_h,
+                           portrait ? r.h : r.w, portrait ? r.w : r.h };
+    unsigned left = centered_origin(output.w, scale.h_mul, surface_w);
+    unsigned top = centered_origin(output.h, scale.v_mul, surface_h);
+    if (left > UINT16_MAX || top > UINT16_MAX) { errno = ERANGE; return -1; }
+    hcfb_lefttop_pos_t pos = {left, top};
+    /* SET_LEFTTOP stages source coordinates. SET_SCALE latches both. */
+    if (ioctl(fb, HCFBIOSET_SET_LEFTTOP_POS, &pos) < 0 ||
+        ioctl(fb, HCFBIOSET_SCALE, &scale) < 0) return -1;
+    dbg_log("Game viewport: %dx%d in %dx%d at %u,%u %ux%u (%s)\n",
+            w, h, pw, ph, r.x, r.y, r.w, r.h, portrait ? "rotated" : "landscape");
+    return 0;
+}
+
+void game_display_leave(void)
+{
+    unmap_pages();
+    if (active) {
+        if (direct_scanout) {
+            /* Drop the game's native resolution before the stock painter
+             * takes over again (also covers a partly configured raw mode). */
+            struct fb_var_screeninfo restore = saved;
+            restore.activate = FB_ACTIVATE_NOW;
+            ioctl(fb, FBIOPUT_VSCREENINFO, &restore);
+        }
+        lock_video();
+        driver_aspect(1);
+        int rc = surface_init(saved.xres, saved.yres, 1);
+        if (rc < 0)
+            fprintf(stderr, "Could not restore stock game display surface\n");
+        /* fb0 scale and origin can survive surface reinitialization and exec. */
+        restore_ui_view(fb, &saved, &output);
+        unlock_video();
+    }
+    if (fb >= 0) close(fb);
+    fb = -1;
+    active = surface_w = surface_h = last_w = last_h = 0;
+}
+
+int game_display_present(const void *src, int w, int h, int pitch,
+                         enum scale_size mode, double aspect, int pw, int ph)
+{
+    if (unavailable || !src || w < 1 || h < 1 || w > UINT16_MAX - 1 ||
+        h > UINT16_MAX || pitch < 2*w) return 0;
+    if (!active) {
+        failed_step = "open framebuffer or identify LCD";
+        if (open_game(pw, ph) < 0) goto fail;
+    }
+    if (w != last_w || h != last_h || (int)mode != last_mode || aspect != last_aspect) {
+        failed_step = "configure game surface";
+        if (set_surface(w, h) < 0) goto fail;
+        failed_step = "set hardware scale and origin";
+        if (set_view(pw, ph, w, h, mode, aspect) < 0) goto fail;
+        last_w = w;
+        last_h = h;
+        last_mode = mode;
+        last_aspect = aspect;
+    }
+    if (!direct_scanout) {
+        /* fbdev_draw_frame copies each native row before it signals the
+         * painter. The core may reuse its buffer as soon as this returns. */
+        lock_video();
+        draw(src, 0, 0, w, h, pitch);
+        unlock_video();
+    } else {
+        unsigned next = scanout.yoffset ? 0 : (unsigned)h;
+        unsigned char *dst = pages + next * stride;
+        if (stride == (size_t)pitch && pitch == w * 2) {
+            memcpy(dst, src, (size_t)pitch * h);
+        } else {
+            for (int y = 0; y < h; ++y)
+                memcpy(dst + y * stride, (const char *)src + (size_t)y * pitch, 2*w);
+        }
+        scanout.yoffset = next;
+        scanout.activate = FB_ACTIVATE_VBL;
+        if (ioctl(fb, FBIOPAN_DISPLAY, &scanout) < 0) {
+            failed_step = "flip native game frame";
+            goto fail;
+        }
+    }
+    return 1;
+fail:
+    dbg_log("Game display fallback: %s, src=%dx%d panel=%dx%d errno=%d\n",
+            failed_step, w, h, pw, ph, errno);
+    game_display_leave();
+    unavailable = 1;
+    fprintf(stderr, "Game viewport unavailable; using stock hardware fit/fill\n");
+    return 0;
+}
