@@ -788,6 +788,10 @@ void handle_emu_action(emu_action action)
 	case EACTION_QUIT:
 		should_quit = 1;
 		break;
+	case EACTION_RESET:
+		/* Same call as the menu's "Reset game". */
+		current_core.retro_reset();
+		break;
 	default:
 		break;
 	}

@@ -16,6 +16,8 @@ typedef enum {
   EACTION_LOAD_STATE,
   EACTION_SCREENSHOT,
   EACTION_QUIT,
+  /* Append only: 1 << EACTION_x is what config files store for a bind. */
+  EACTION_RESET,
 } emu_action;
 
 extern bool should_quit;

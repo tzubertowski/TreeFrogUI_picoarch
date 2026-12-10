@@ -14,6 +14,7 @@
 #include "options.h"
 #include "overrides.h"
 #include "plat.h"
+#include "reset_hotkey.h"
 #include "util.h"
 
 extern int g_debug_frame;
@@ -725,6 +726,15 @@ static void pa_input_poll(void) {
 		if (!(raw & (SEL_BIT | FN_BIT))) { if (++menu_off_cnt >= 8) { menu_armed = 1; ss_armed = 1; } }
 		else menu_off_cnt = 0;
 		prev_raw = raw;
+		/* Bindable "Reset Game" (Options > Emulator controls). This is the only
+		 * emulator bind read from actions[IN_BINDTYPE_EMU] here: a Save/Load/FF/HUD
+		 * bind stays as inert as it was. No default key. SELECT or FN held means a
+		 * hotkey is in progress (menu, save/load, FF, screenshot), so no reset. */
+		{
+			static struct reset_hotkey reset_hk;
+			if (reset_hotkey_poll(&reset_hk, actions[IN_BINDTYPE_EMU], (raw & (SEL_BIT | FN_BIT)) != 0))
+				handle_emu_action(EACTION_RESET);
+		}
 		/* Game buttons come from the REMAPPABLE bind table (in_update filled
 		 * actions[] above from the per-button SDL keys the input thread emits).
 		 * This is the adapter: OPTION→PLAYER CONTROL edits these binds and they
