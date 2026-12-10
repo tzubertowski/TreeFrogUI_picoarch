@@ -13,6 +13,11 @@ extern int config_scale_filter_loaded;
  * holds no saved Filter. */
 int config_frogui_filter_applies(int config_override);
 
+/* Reads the whole stream into a new zero-terminated buffer for config_read().
+ * Returns NULL when the size cannot be found or the memory is not there; the
+ * caller frees the buffer and closes the stream. */
+char *config_read_file(FILE *f);
+
 void config_write(FILE *f);
 void config_read(const char *cfg);
 

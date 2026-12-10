@@ -565,7 +565,6 @@ int save_config(int is_game)
 static void alloc_config_buffer(char **config_ptr) {
 	char config_filename[MAX_PATH];
 	FILE *config_file;
-	size_t length;
 	config_override = 0;
 
 	config_file_name(config_filename, MAX_PATH, 1);
@@ -586,13 +585,7 @@ static void alloc_config_buffer(char **config_ptr) {
 
 	PA_INFO("Loading config from %s\n", config_filename);
 
-	fseek(config_file, 0, SEEK_END);
-	length = ftell(config_file);
-	fseek(config_file, 0, SEEK_SET);
-
-	*config_ptr = calloc(1, length);
-
-	fread(*config_ptr, 1, length, config_file);
+	*config_ptr = config_read_file(config_file);
 	fclose(config_file);
 }
 

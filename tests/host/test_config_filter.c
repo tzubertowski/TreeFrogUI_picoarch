@@ -1,6 +1,5 @@
 /* Host-side test for config.c: runs on any machine with a C compiler, no
  * SF3000 toolchain or device needed. Build and run with tests/host/run.sh. */
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,19 +7,6 @@
 #include "config.h"
 #include "main.h"
 #include "options.h"
-
-/* ---- stubs for everything config.c links against ---- */
-int show_fps, show_cpu, show_hud, limit_frames, enable_audio, ff_enabled;
-int rewind_enabled, audio_mono, sf3000_sharpness, aspect_ratio_mode;
-int optimize_text;
-unsigned audio_buffer_size;
-enum scale_size scale_size;
-enum scale_filter scale_filter;
-struct core_options core_options;
-
-const char *options_get_value(const char *key) { (void)key; return ""; }
-void options_set_value(const char *key, const char *value) { (void)key; (void)value; }
-void core_log_cb(enum retro_log_level level, const char *fmt, ...) { (void)level; (void)fmt; }
 
 static int failures;
 
