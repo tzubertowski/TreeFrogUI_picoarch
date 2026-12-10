@@ -126,7 +126,7 @@ static int content_patch_compare(const struct dirent **d1, const struct dirent *
 }
 
 static int content_patch(const struct content *content, void *data, size_t size, void **out, size_t *out_size) {
-	struct dirent **namelist;
+	struct dirent **namelist = NULL;
 	char pattern[MAX_PATH];
 	char patch_path[MAX_PATH];
 	int n = 0;
@@ -152,6 +152,7 @@ static int content_patch(const struct content *content, void *data, size_t size,
 
 	if (n < 0) {
 		PA_ERROR("Error reading directory: %s\n", strerror(errno));
+		n = 0; /* nothing to free below */
 		goto finish;
 	}
 
