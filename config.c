@@ -73,15 +73,17 @@ static void parse_str_val(char *cval, const char *src)
 		*tmp = 0;
 }
 
-static void parse_num_val(uint32_t *cval, const char *src)
+/* Returns 1 when a number was read into *cval, 0 when src holds none. */
+static int parse_num_val(uint32_t *cval, const char *src)
 {
 	char *tmp = NULL;
 	uint32_t val;
 	val = strtoul(src, &tmp, 10);
 	if (tmp == NULL || src == tmp)
-		return; // parse failed
+		return 0; // parse failed
 
 	*cval = val;
+	return 1;
 }
 
 static const char *config_find_value(const char* cfg, const char *key) {
@@ -100,8 +102,17 @@ static const char *config_find_value(const char* cfg, const char *key) {
 	return tmp;
 }
 
+int config_scale_filter_loaded = 0;
+
+int config_frogui_filter_applies(int config_override)
+{
+	return !config_override && !config_scale_filter_loaded;
+}
+
 void config_read(const char* cfg)
 {
+	config_scale_filter_loaded = 0;
+
 	for (size_t i = 0; i < array_size(config_data); i++) {
 		const char *tmp = config_find_value(cfg, config_data[i].name);
 		if (!tmp)
@@ -112,7 +123,9 @@ void config_read(const char* cfg)
 			continue;
 		}
 
-		parse_num_val(config_data[i].val, tmp);
+		if (parse_num_val(config_data[i].val, tmp) &&
+		    config_data[i].val == (void *)&scale_filter)
+			config_scale_filter_loaded = 1;
 	}
 
 	for (size_t i = 0; i < core_options.len; i++) {
