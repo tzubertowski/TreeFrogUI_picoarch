@@ -82,6 +82,10 @@ void options_init(const struct retro_core_option_definition *defs) {
 		const char *desc = CORE_OVERRIDE(override, desc, def->desc);
 		const char *info = CORE_OVERRIDE(override, info, def->info);
 
+		/* The menu needs a label, and a core may leave desc unset */
+		if (!desc)
+			desc = def->key;
+
 		len = strlen(def->key) + 1;
 		entry->key = (char *)calloc(len, sizeof(char));
 		if (!entry->key) {
@@ -229,6 +233,8 @@ void options_init_variables(const struct retro_variable *vars) {
 			core_options.visible_len--;
 
 		entry->visible = true;
+		if (!retro_var_value)
+			retro_var_value = "";
 		len = strlen(retro_var_value) + 1;
 		value = (char *)calloc(len, sizeof(char));
 		if (!value) {
@@ -247,6 +253,11 @@ void options_init_variables(const struct retro_variable *vars) {
 			entry->desc = value;
 			p++;
 			p++;
+		} else {
+			/* No "description; " prefix: label the entry with its key and
+			 * read the whole string as the value list */
+			entry->desc = entry->key;
+			p = value;
 		}
 
 		opt_ptr = p;
