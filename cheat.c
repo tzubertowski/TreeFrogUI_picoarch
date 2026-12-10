@@ -77,7 +77,6 @@ static int parse_bool(const char *ptr, int *out) {
 
 static int parse_string(const char *ptr, char *buf, size_t len) {
 	int index = 0;
-	size_t input_len = strlen(ptr);
 
 	buf[0] = '\0';
 
@@ -85,7 +84,7 @@ static int parse_string(const char *ptr, char *buf, size_t len) {
 		return -1;
 
 	while (*ptr != '\0' && *ptr != '"' && index < len - 1) {
-		if (*ptr == '\\' && index < input_len - 1) {
+		if (*ptr == '\\' && ptr[1] != '\0') {
 			ptr++;
 			buf[index++] = *ptr++;
 		} else if (*ptr == '&' && !strncmp(ptr, "&quot;", 6)) {
