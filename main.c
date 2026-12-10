@@ -164,10 +164,18 @@ static void apply_brightness(int level) {
 	DBG("DBG apply_brightness: level=%d -> %d\n", level, out);
 }
 static void load_frogui_settings(void) {
-	/* filter: FrogUI's choice is only the DEFAULT: if this game has its own
-	 * config (config_override), its in-menu Filter choice wins, so don't
-	 * clobber it here. sharp has no FrogUI keyword — per-game only. */
-	if (!config_override) {
+	/* filter: FrogUI's choice is only the DEFAULT. FrogUI always writes one
+	 * (bilinear unless an old settings.txt says nearest; the menu option is
+	 * gone), so it may only fill in when no saved config carries a Filter
+	 * choice: neither this game's own config (config_override) nor the
+	 * per-system picoarch.cfg. Otherwise a Nearest/Sharp pick saved as global
+	 * config was reset on every launch.
+	 * load_config() runs again on every option registration (core.c), and
+	 * some cores register during game load, after this function, so for them
+	 * a saved Filter is applied again anyway; the flag is set from the same
+	 * file each time and stays consistent.
+	 * sharp has no FrogUI keyword — it can only come from a saved config. */
+	if (config_frogui_filter_applies(config_override)) {
 		if (frogui_setting_is("filter", "bilinear"))     scale_filter = SCALE_FILTER_BILINEAR;
 		else if (frogui_setting_is("filter", "nearest")) scale_filter = SCALE_FILTER_NEAREST;
 	}
@@ -557,7 +565,6 @@ int save_config(int is_game)
 static void alloc_config_buffer(char **config_ptr) {
 	char config_filename[MAX_PATH];
 	FILE *config_file;
-	size_t length;
 	config_override = 0;
 
 	config_file_name(config_filename, MAX_PATH, 1);
@@ -578,13 +585,7 @@ static void alloc_config_buffer(char **config_ptr) {
 
 	PA_INFO("Loading config from %s\n", config_filename);
 
-	fseek(config_file, 0, SEEK_END);
-	length = ftell(config_file);
-	fseek(config_file, 0, SEEK_SET);
-
-	*config_ptr = calloc(1, length);
-
-	fread(*config_ptr, 1, length, config_file);
+	*config_ptr = config_read_file(config_file);
 	fclose(config_file);
 }
 
