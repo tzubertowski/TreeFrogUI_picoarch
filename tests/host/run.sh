@@ -26,7 +26,7 @@ status=0
 for t in tests/host/test_*.c; do
 	name=$(basename "$t" .c)
 	$CC -Wall -Wno-unused-function $SANFLAGS -I. -Ilibretro-common/include \
-		-o "$OUT/$name" "$t" tests/host/stubs.c config.c
+		-o "$OUT/$name" "$t" tests/host/stubs.c config.c patch.c
 	"$OUT/$name" || status=1
 done
 exit $status
