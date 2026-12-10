@@ -149,6 +149,9 @@ static int find_entry(FILE *zip, const char **extensions, struct file_info *info
 		case 8: /* DEFLATE */
 			info->inflate = write_inflate;
 			break;
+		default:
+			PA_ERROR("Unsupported zip compression method\n");
+			return -1;
 		}
 
 		ret = 0;
