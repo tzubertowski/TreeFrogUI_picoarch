@@ -11,7 +11,7 @@
 #define CHUNK 65536
 
 #define LE_READ16(buf) ((uint16_t)(((uint8_t *)(buf))[1] << 8 | ((uint8_t *)(buf))[0]))
-#define LE_READ32(buf) ((uint32_t)(((uint8_t *)(buf))[3] << 24 | ((uint8_t *)(buf))[2] << 16 | ((uint8_t *)(buf))[1] << 8 | ((uint8_t *)(buf))[0]))
+#define LE_READ32(buf) ((uint32_t)((uint32_t)((uint8_t *)(buf))[3] << 24 | ((uint8_t *)(buf))[2] << 16 | ((uint8_t *)(buf))[1] << 8 | ((uint8_t *)(buf))[0]))
 
 struct file_info {
 	uint32_t compressed_size;
@@ -103,8 +103,12 @@ static int find_entry(FILE *zip, const char **extensions, struct file_info *info
 	while(1) {
 		bool match = false;
 
-		if (next)
-			fseek(zip, next, SEEK_CUR);
+		if (next) {
+			/* Sizes of 2 GiB or more turn negative where long is 32
+			 * bits and would seek backwards, onto a header already read */
+			if ((long)next < 0 || fseek(zip, (long)next, SEEK_CUR))
+				break;
+		}
 
 		if (HEADER_SIZE != fread(header, 1, HEADER_SIZE, zip))
 			break;
