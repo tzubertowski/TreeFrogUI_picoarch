@@ -126,7 +126,7 @@ static int content_patch_compare(const struct dirent **d1, const struct dirent *
 }
 
 static int content_patch(const struct content *content, void *data, size_t size, void **out, size_t *out_size) {
-	struct dirent **namelist;
+	struct dirent **namelist = NULL;
 	char pattern[MAX_PATH];
 	char patch_path[MAX_PATH];
 	int n = 0;
@@ -152,6 +152,7 @@ static int content_patch(const struct content *content, void *data, size_t size,
 
 	if (n < 0) {
 		PA_ERROR("Error reading directory: %s\n", strerror(errno));
+		n = 0; /* nothing to free below */
 		goto finish;
 	}
 
@@ -161,6 +162,7 @@ static int content_patch(const struct content *content, void *data, size_t size,
 
 	for (i = 0; i < n; i++) {
 		free(patch_data);
+		patch_data = NULL;
 		snprintf(patch_path, sizeof(patch_path), "%s%s%s", dir, "/", namelist[i]->d_name);
 
 		if (alloc_readfile(patch_path, &patch_data, &patch_size)) {
@@ -280,12 +282,15 @@ finish:
 
 static void content_has_m3u(struct content *content) {
 	char* tmp;
-	char m3u_path[256];
-	char base_path[256];
-	char dir_name[256];
+	char m3u_path[MAX_PATH * 2 + 8]; /* directory, "/", its name, ".m3u" */
+	char base_path[MAX_PATH];
+	char dir_name[MAX_PATH];
 
 	strcpy(m3u_path, content->path);
-	tmp = strrchr(m3u_path, '/') + 1;
+	tmp = strrchr(m3u_path, '/');
+	if (!tmp)
+		return;
+	tmp++;
 	tmp[0] = '\0';
 	
 	strcpy(base_path, m3u_path);
@@ -294,6 +299,8 @@ static void content_has_m3u(struct content *content) {
 	tmp[0] = '\0';
 
 	tmp = strrchr(m3u_path, '/');
+	if (!tmp)
+		return;
 	strcpy(dir_name, tmp);
 	
 	tmp = m3u_path + strlen(m3u_path); 
