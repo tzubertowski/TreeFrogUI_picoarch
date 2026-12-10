@@ -161,6 +161,7 @@ static int content_patch(const struct content *content, void *data, size_t size,
 
 	for (i = 0; i < n; i++) {
 		free(patch_data);
+		patch_data = NULL;
 		snprintf(patch_path, sizeof(patch_path), "%s%s%s", dir, "/", namelist[i]->d_name);
 
 		if (alloc_readfile(patch_path, &patch_data, &patch_size)) {
