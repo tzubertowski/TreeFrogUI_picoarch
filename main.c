@@ -164,10 +164,18 @@ static void apply_brightness(int level) {
 	DBG("DBG apply_brightness: level=%d -> %d\n", level, out);
 }
 static void load_frogui_settings(void) {
-	/* filter: FrogUI's choice is only the DEFAULT: if this game has its own
-	 * config (config_override), its in-menu Filter choice wins, so don't
-	 * clobber it here. sharp has no FrogUI keyword — per-game only. */
-	if (!config_override) {
+	/* filter: FrogUI's choice is only the DEFAULT. FrogUI always writes one
+	 * (bilinear unless an old settings.txt says nearest; the menu option is
+	 * gone), so it may only fill in when no saved config carries a Filter
+	 * choice: neither this game's own config (config_override) nor the
+	 * per-system picoarch.cfg. Otherwise a Nearest/Sharp pick saved as global
+	 * config was reset on every launch.
+	 * load_config() runs again on every option registration (core.c), and
+	 * some cores register during game load, after this function, so for them
+	 * a saved Filter is applied again anyway; the flag is set from the same
+	 * file each time and stays consistent.
+	 * sharp has no FrogUI keyword — it can only come from a saved config. */
+	if (config_frogui_filter_applies(config_override)) {
 		if (frogui_setting_is("filter", "bilinear"))     scale_filter = SCALE_FILTER_BILINEAR;
 		else if (frogui_setting_is("filter", "nearest")) scale_filter = SCALE_FILTER_NEAREST;
 	}
