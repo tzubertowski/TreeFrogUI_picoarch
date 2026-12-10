@@ -66,6 +66,12 @@ void string_wrap(char *string, size_t max_len, size_t max_lines) {
 	for (size_t i = 1; i < max_lines; i++) {
 		char *p = line;
 		char *prev;
+
+		/* Nothing left to wrap. Without this, an empty string, or one whose
+		 * wrapped space was its last character, makes strchr() start one
+		 * byte past the terminator. */
+		if (!*line) break;
+
 		do {
 			prev = p;
 			p = strchr(prev+1, ' ');
