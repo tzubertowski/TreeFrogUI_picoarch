@@ -7,6 +7,7 @@
 #include <sys/types.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include "atomic_file.h"
 #include "cheat.h"
 #include "core.h"
 #include "libpicofe/input.h"
@@ -216,7 +217,6 @@ error:
 
 int pa_state_write(void) {
 	char filename[MAX_PATH];
-	FILE *state_file = NULL;
 	void *state = NULL;
 	int ret = -1;
 
@@ -233,34 +233,23 @@ int pa_state_write(void) {
 
 	state_file_name(filename, MAX_PATH, state_slot);
 
-	state_file = fopen(filename, "w");
-	if (!state_file) {
-		PA_ERROR("Error opening state file: %s\n", strerror(errno));
-		goto error;
-	}
-
+	/* Serialize first, then replace the slot file in one step: the previous
+	 * state survives a failed serialize, a full card, or power loss mid-write. */
 	if (!current_core.retro_serialize(state, state_size)) {
 		PA_ERROR("Error creating save state\n", strerror(errno));
 		goto error;
 	}
 
-	if (state_size != fwrite(state, 1, state_size, state_file)) {
-		PA_ERROR("Error writing state data to file\n");
+	if (atomic_write_file(filename, state, state_size) != 0) {
+		PA_ERROR("Error writing state file: %s\n", strerror(errno));
 		goto error;
 	}
 
 	plat_dump_screen(filename);
-
-	if (state_file) {
-		fflush(state_file);
-		fsync(fileno(state_file));
-	}
 	ret = 0;
 error:
 	if (state)
 		free(state);
-	if (state_file)
-		fclose(state_file);
 
 	return ret;
 }
