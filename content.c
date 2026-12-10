@@ -282,12 +282,15 @@ finish:
 
 static void content_has_m3u(struct content *content) {
 	char* tmp;
-	char m3u_path[256];
-	char base_path[256];
-	char dir_name[256];
+	char m3u_path[MAX_PATH * 2 + 8]; /* directory, "/", its name, ".m3u" */
+	char base_path[MAX_PATH];
+	char dir_name[MAX_PATH];
 
 	strcpy(m3u_path, content->path);
-	tmp = strrchr(m3u_path, '/') + 1;
+	tmp = strrchr(m3u_path, '/');
+	if (!tmp)
+		return;
+	tmp++;
 	tmp[0] = '\0';
 	
 	strcpy(base_path, m3u_path);
@@ -296,6 +299,8 @@ static void content_has_m3u(struct content *content) {
 	tmp[0] = '\0';
 
 	tmp = strrchr(m3u_path, '/');
+	if (!tmp)
+		return;
 	strcpy(dir_name, tmp);
 	
 	tmp = m3u_path + strlen(m3u_path); 
