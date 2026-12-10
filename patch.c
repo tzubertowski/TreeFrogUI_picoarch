@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "main.h"
 #include "patch.h"
 #include "util.h"
@@ -47,18 +48,39 @@ enum bps_mode {
 	BPS_MODE_DST_COPY,
 };
 
-static uint64_t bps_decode(const uint8_t *patch, size_t *index) {
+/* Reads a BPS variable-length number from patch[*index, end). Returns -1 when
+ * the number runs past `end` or is too large to be a real offset or size. */
+static int bps_decode(const uint8_t *patch, size_t end, size_t *index, uint64_t *value) {
 	uint64_t data = 0, shift = 1;
 
 	while (1) {
-		uint8_t x = patch[(*index)++];
-		data += (x & 0x7f) * shift;
+		uint8_t x;
+
+		if (*index >= end)
+			return -1;
+
+		x = patch[(*index)++];
+		data += (uint64_t)(x & 0x7f) * shift;
 		if (x & 0x80) break;
+		if (shift >= ((uint64_t)1 << 56))
+			return -1;
 		shift <<= 7;
 		data += shift;
 	}
 
-	return data;
+	*value = data;
+	return 0;
+}
+
+/* Same, for a value that is used as a size in memory. */
+static int bps_decode_size(const uint8_t *patch, size_t end, size_t *index, size_t *value) {
+	uint64_t v;
+
+	if (bps_decode(patch, end, index, &v) || v > (uint64_t)SIZE_MAX)
+		return -1;
+
+	*value = (size_t)v;
+	return 0;
 }
 
 static int patch_bps(const uint8_t *in, size_t in_size,
@@ -66,24 +88,35 @@ static int patch_bps(const uint8_t *in, size_t in_size,
               uint8_t *out, size_t *out_size) {
 	size_t src_size, target_size, metadata_size;
 	size_t written = 0;
-	size_t src_rel_offset = 0, dst_rel_offset = 0;
+	int64_t src_rel_offset = 0, dst_rel_offset = 0;
 	uint32_t source_hash = 0, patch_hash = 0, target_hash = 0;
 	size_t i = 0;
+	size_t end;
 	int j = 0;
 
 	if (patch_size < 19) {
 		return -1;
 	}
 
+	/* The last 12 bytes are the three CRC32 fields; everything the decoder
+	 * reads before them must stay inside [0, end). */
+	end = patch_size - 12;
+
 	i = 4; /* skip BPS1 header */
 
-	src_size = bps_decode(patch, &i);
+	if (bps_decode_size(patch, end, &i, &src_size)) {
+		PA_ERROR("Truncated BPS patch\n");
+		return -1;
+	}
 	if (src_size != in_size) {
 		PA_ERROR("Input size does not match expected size: %d != %d\n", in_size, src_size);
 		return -1;
 	}
 
-	target_size = bps_decode(patch, &i);
+	if (bps_decode_size(patch, end, &i, &target_size)) {
+		PA_ERROR("Truncated BPS patch\n");
+		return -1;
+	}
 
 	if (!out) {
 		*out_size = target_size;
@@ -93,41 +126,86 @@ static int patch_bps(const uint8_t *in, size_t in_size,
 		return -1;
 	}
 
-	metadata_size = bps_decode(patch, &i);
+	if (bps_decode_size(patch, end, &i, &metadata_size) || metadata_size > end - i) {
+		PA_ERROR("Invalid BPS metadata size\n");
+		return -1;
+	}
 	i += metadata_size;
 
-	while(i < patch_size - 12) {
-		size_t length = bps_decode(patch, &i);
-		enum bps_mode mode = length & 3;
-		int offset = 0;
-		length = (length >> 2) + 1;
+	while(i < end) {
+		uint64_t action, raw_offset;
+		size_t length;
+		enum bps_mode mode;
+
+		if (bps_decode(patch, end, &i, &action)) {
+			PA_ERROR("Truncated BPS patch\n");
+			return -1;
+		}
+		mode = action & 3;
+		action = (action >> 2) + 1;
+
+		/* Every action produces `length` bytes of output, and never more than
+		 * the target holds. */
+		if (action > target_size - written) {
+			PA_ERROR("BPS action writes past the end of the output\n");
+			return -1;
+		}
+		length = (size_t)action;
 
 		switch(mode) {
 		case BPS_MODE_SRC_READ:
-			while (length--) {
-				out[written] = in[written];
-				written++;
+			if (written > in_size || length > in_size - written) {
+				PA_ERROR("BPS action reads past the end of the input\n");
+				return -1;
 			}
+			memcpy(out + written, in + written, length);
+			written += length;
 			break;
 		case BPS_MODE_DST_READ:
-			while (length--)
-				out[written++] = patch[i++];
+			if (length > end - i) {
+				PA_ERROR("BPS action reads past the end of the patch\n");
+				return -1;
+			}
+			memcpy(out + written, patch + i, length);
+			i += length;
+			written += length;
 			break;
 		case BPS_MODE_SRC_COPY:
 		case BPS_MODE_DST_COPY:
-			offset = bps_decode(patch, &i);
-			offset = offset & 1 ? -(offset >> 1) : (offset >> 1);
+		{
+			int64_t offset, rel;
+
+			if (bps_decode(patch, end, &i, &raw_offset) || (raw_offset >> 1) > 0xffffffffu) {
+				PA_ERROR("Invalid BPS copy offset\n");
+				return -1;
+			}
+			offset = (int64_t)(raw_offset >> 1);
+			if (raw_offset & 1)
+				offset = -offset;
 
 			if (mode == BPS_MODE_SRC_COPY) {
-				src_rel_offset += offset;
-				while (length--)
-					out[written++] = in[src_rel_offset++];
+				rel = src_rel_offset + offset;
+				if (rel < 0 || (uint64_t)rel > in_size || length > in_size - (size_t)rel) {
+					PA_ERROR("BPS copy reads outside of the input\n");
+					return -1;
+				}
+				memcpy(out + written, in + rel, length);
+				written += length;
+				src_rel_offset = rel + (int64_t)length;
 			} else {
-				dst_rel_offset += offset;
+				rel = dst_rel_offset + offset;
+				/* Copies may overlap what they write, so go byte by byte, but
+				 * the read position must start inside the written part. */
+				if (rel < 0 || (uint64_t)rel >= written) {
+					PA_ERROR("BPS copy reads outside of the output\n");
+					return -1;
+				}
+				dst_rel_offset = rel + (int64_t)length;
 				while (length--)
-					out[written++] = out[dst_rel_offset++];
+					out[written++] = out[rel++];
 			}
 			break;
+		}
 		}
 	}
 
@@ -137,15 +215,15 @@ static int patch_bps(const uint8_t *in, size_t in_size,
 	}
 
 	for (j = 0; j < 32; j += 8) {
-		source_hash |= patch[i++] << j;
+		source_hash |= (uint32_t)patch[i++] << j;
 	}
 
 	for (j = 0; j < 32; j += 8) {
-		target_hash |= patch[i++] << j;
+		target_hash |= (uint32_t)patch[i++] << j;
 	}
 
 	for (j = 0; j < 32; j += 8) {
-		patch_hash |= patch[i++] << j;
+		patch_hash |= (uint32_t)patch[i++] << j;
 	}
 
 	if (source_hash != crc32(in, in_size)) {
@@ -201,16 +279,19 @@ static int patch_ips(const uint8_t *in, size_t in_size,
 			len |= patch[i++];
 
 			if (len) {
-				if (i > patch_size - len)
+				/* Compare against what is left: `patch_size - len` wraps
+				 * around when the record is longer than the whole patch. */
+				if (len > patch_size - i)
 					break;
-				
+
 				if (out) {
-					while (len-- && offset < *out_size) {
-						out[offset++] = patch[i++];
-					}
-				} else {
-					i += len;
+					size_t k;
+					for (k = 0; k < len && offset + k < *out_size; k++)
+						out[offset + k] = patch[i + k];
 				}
+				/* Always skip the whole record, also when its tail did not
+				 * fit in the output, or the next record is read mid-data. */
+				i += len;
 			} else if (i <= patch_size - 3) { /* RLE */
 				len  = patch[i++] << 8;
 				len |= patch[i++];
