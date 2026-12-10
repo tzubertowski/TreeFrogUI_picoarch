@@ -80,6 +80,7 @@ me_bind_action emuctrl_actions[] =
 	{ "Load State       ", 1 << EACTION_LOAD_STATE, "Load State" },
 	{ "Toggle FPS/CPU%  ", 1 << EACTION_TOGGLE_HUD, "Toggle FPS/CPU%" },
 	{ "Toggle FF        ", 1 << EACTION_TOGGLE_FF, "Toggle FF" },
+	{ "Reset Game       ", 1 << EACTION_RESET, "Reset Game" },
 	// { "Take Screenshot  ", 1 << EACTION_SCREENSHOT },
 	{ NULL,                0, NULL }
 };
@@ -978,6 +979,7 @@ static void menu_localize(void)
 	emuctrl_actions[1].name = (char *)tr_or("pico.emu.load_state", "Load State       ");
 	emuctrl_actions[2].name = (char *)tr_or("pico.emu.toggle_hud", "Toggle FPS/CPU%  ");
 	emuctrl_actions[3].name = (char *)tr_or("pico.emu.fast_forward", "Toggle FF        ");
+	emuctrl_actions[4].name = (char *)tr_or("pico.menu.reset_game", "Reset Game       ");
 }
 
 static void draw_savestate_bg(int slot)
