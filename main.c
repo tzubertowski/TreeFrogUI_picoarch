@@ -52,6 +52,7 @@ bool should_quit = false;
 unsigned current_audio_buffer_size;
 char core_name[MAX_PATH];
 int config_override = 0;
+int config_game_filter = 0;
 int g_debug_frame = 0;
 static int g_stock_battery = 1; /* SF3000 cubevol indicator; harmless elsewhere */
 static int g_battery_indicator = 1; /* "battery_indicator" setting: 0 hides the indicator in menus */
@@ -168,9 +169,11 @@ static void apply_brightness(int level) {
 }
 static void load_frogui_settings(void) {
 	/* filter: FrogUI's choice is only the DEFAULT: if this game has its own
-	 * config (config_override), its in-menu Filter choice wins, so don't
-	 * clobber it here. sharp has no FrogUI keyword — per-game only. */
-	if (!config_override) {
+	 * config that sets scale_filter (config_game_filter), its in-menu Filter
+	 * choice wins, so don't clobber it here.  A sparse game config written by
+	 * FrogUI has no scale_filter key and must not freeze the filter.
+	 * sharp has no FrogUI keyword — per-game only. */
+	if (!config_game_filter) {
 		if (frogui_setting_is("filter", "bilinear"))     scale_filter = SCALE_FILTER_BILINEAR;
 		else if (frogui_setting_is("filter", "nearest")) scale_filter = SCALE_FILTER_NEAREST;
 	}
@@ -543,13 +546,13 @@ static void fb1_menu_exit(void) {
 	battery_warn_poll();
 }
 
-void set_defaults(void)
+/* The built-in defaults of the generic (config file) keys.  Shared with the sparse "Save config"
+ * writer, which needs them to know what a config file would inherit. */
+static void set_generic_defaults(void)
 {
 	show_fps = 0;
 	show_cpu = 0;
-	show_hud = 1;
 	limit_frames = 1;
-	enable_audio = 1;
 	ff_enabled = 0;       /* off by default; enable per-core in the menu */
 	rewind_enabled = 0;   /* off by default; reserves RAM + slows frames when on */
 	audio_mono = 0;       /* keep core stereo channels separate by default */
@@ -557,8 +560,15 @@ void set_defaults(void)
 	scale_size = SCALE_SIZE_ASPECT;  /* default: aspect — integer & full are slower on the HW scaler */
 	aspect_ratio_mode = 1;           /* Native (merged Aspect-ratio control default) */
 	scale_filter = SCALE_FILTER_NEAREST;
-	scale_effect = default_scale_effect;
 	optimize_text = 1;
+}
+
+void set_defaults(void)
+{
+	set_generic_defaults();
+	show_hud = 1;
+	enable_audio = 1;
+	scale_effect = default_scale_effect;
 	// max_upscale = 8;
 	
 	scale_update_scaler();
@@ -575,20 +585,79 @@ void set_defaults(void)
 	options_update_changed();
 }
 
+#define TF_GLOBAL_CFG "/mnt/sdcard/frogui/global.cfg"
+static char *read_cfg_file(const char *path);
+
+/* What the generic keys would be if the file being saved did not exist: built-in defaults, then
+ * global.cfg, and for a game file also the system file.  The live values are restored afterwards. */
+static void config_baseline(int is_game, uint32_t *out)
+{
+	size_t n = config_generic_count();
+	uint32_t *live = malloc(n * sizeof(*live));
+	uint32_t sharpness_live = sf3000_sharpness;
+	char sys_path[MAX_PATH];
+	char *buf;
+
+	if (!live) {
+		config_generic_get(out);   /* no memory: baseline = live, i.e. only pre-existing keys get written */
+		config_hotkey_baseline_clear();
+		return;
+	}
+	config_generic_get(live);
+	set_generic_defaults();
+	sf3000_sharpness = 0;
+	config_hotkey_baseline_clear();
+	if (!g_is_frogui && (buf = read_cfg_file(TF_GLOBAL_CFG))) {
+		config_read_generic(buf);
+		config_hotkey_baseline_read(buf);
+		free(buf);
+	}
+	if (is_game) {
+		config_file_name(sys_path, MAX_PATH, 0);
+		if ((buf = read_cfg_file(sys_path))) {
+			config_read_generic(buf);
+			config_hotkey_baseline_read(buf);
+			free(buf);
+		}
+	}
+	config_generic_get(out);
+	config_generic_set(live);
+	sf3000_sharpness = sharpness_live;
+	free(live);
+}
+
+/* "Save config" / "Save global config" (the system file).  Sparse: the generic keys (aspect, FPS,
+ * sharpness, ...) are written only when they differ from what the layers below would give, or
+ * when the file already had them; core options and button binds are always written, since they
+ * belong to the core.  So saving a palette no longer pins every inherited setting. */
 int save_config(int is_game)
 {
 	char config_filename[MAX_PATH];
 	FILE *config_file;
+	char *existing;
+	size_t n = config_generic_count();
+	uint32_t *base = malloc(n * sizeof(*base));
+	int filter_idx = config_generic_index("scale_filter");
 
 	config_file_name(config_filename, MAX_PATH, is_game);
 	DBG("DBG save_config(is_game=%d) → %s\n", is_game, config_filename);
+	if (!base)
+		return -1;
+	existing = read_cfg_file(config_filename);     /* before the file is truncated */
+	config_baseline(is_game, base);
+	/* The filter is chosen by FrogUI and not editable here: never add it, only keep an existing line. */
+	if (filter_idx >= 0)
+		base[filter_idx] = (uint32_t)scale_filter;
+
 	config_file = fopen(config_filename, "wb");
 	if (!config_file) {
 		fprintf(stderr, "Could not write config to %s (errno=%d)\n", config_filename, errno);
+		free(existing);
+		free(base);
 		return -1;
 	}
 
-	config_write(config_file);
+	config_write_sparse(config_file, base, existing);
 	config_write_keys(config_file);
 
 	fflush(config_file);
@@ -596,70 +665,112 @@ int save_config(int is_game)
 	fclose(config_file);
 	DBG("DBG save_config: fclose done\n");
 
-	if (is_game)
+	if (is_game) {
 		config_override = 1;
+		config_game_filter = existing && config_has_key(existing, "scale_filter");
+	}
+	free(existing);
+	free(base);
 
 	return 0;
 }
 
-static void alloc_config_buffer(char **config_ptr) {
-	char config_filename[MAX_PATH];
-	FILE *config_file;
-	size_t length;
-	config_override = 0;
+/* Read a whole file into a NUL-terminated heap buffer (config_find_value() runs strstr() on it;
+ * the old buffer was exactly the file length with no terminator). NULL if missing/unreadable. */
+static char *read_cfg_file(const char *path) {
+	FILE *f = fopen(path, "rb");
+	long length;
+	char *buf;
+	size_t got;
 
-	config_file_name(config_filename, MAX_PATH, 1);
-	DBG("DBG alloc_config_buffer: try game-cfg=%s\n", config_filename);
-	config_file = fopen(config_filename, "rb");
-	if (config_file) {
-		config_override = 1;
-		DBG("DBG alloc_config_buffer: game-cfg HIT\n");
-	} else {
-		config_file_name(config_filename, MAX_PATH, 0);
-		DBG("DBG alloc_config_buffer: try global-cfg=%s\n", config_filename);
-		config_file = fopen(config_filename, "rb");
-		DBG("DBG alloc_config_buffer: global-cfg %s\n", config_file ? "HIT" : "MISS");
+	if (!f)
+		return NULL;
+	if (fseek(f, 0, SEEK_END) != 0 || (length = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0) {
+		fclose(f);
+		return NULL;
 	}
-
-	if (!config_file)
-		return;
-
-	PA_INFO("Loading config from %s\n", config_filename);
-
-	fseek(config_file, 0, SEEK_END);
-	length = ftell(config_file);
-	fseek(config_file, 0, SEEK_SET);
-
-	*config_ptr = calloc(1, length);
-
-	fread(*config_ptr, 1, length, config_file);
-	fclose(config_file);
+	buf = calloc(1, (size_t)length + 1);
+	if (!buf) {
+		fclose(f);
+		return NULL;
+	}
+	got = fread(buf, 1, (size_t)length, f);
+	buf[got] = '\0';
+	fclose(f);
+	return buf;
 }
 
+/* Settings are layered: global.cfg, then the system file, then the game file; a key that is
+ * absent from a later file keeps the earlier value (config_read() skips absent keys).  Files
+ * written by "Save config" hold every key, so for them this is the same as before: the game file
+ * replaces the system file.  global.cfg does not exist unless someone creates it, and is not
+ * applied to FrogUI itself. */
 void load_config(void)
 {
-	char *config = NULL;
-	alloc_config_buffer(&config);
+	char sys_path[MAX_PATH], game_path[MAX_PATH];
+	char *buf;
+	config_override = 0;
+	config_game_filter = 0;
+	hotkeys_clear();
 
-	if (config) {
-		config_read(config);
-		free(config);
+	if (!g_is_frogui && (buf = read_cfg_file(TF_GLOBAL_CFG))) {
+		DBG("DBG load_config: layer global %s\n", TF_GLOBAL_CFG);
+		config_read(buf);
+		free(buf);
 	}
+
+	config_file_name(sys_path, MAX_PATH, 0);
+	if ((buf = read_cfg_file(sys_path))) {
+		DBG("DBG load_config: layer system %s\n", sys_path);
+		config_read(buf);
+		free(buf);
+	}
+
+	config_file_name(game_path, MAX_PATH, 1);
+	if (strcmp(game_path, sys_path) != 0) {
+		if ((buf = read_cfg_file(game_path))) {
+			DBG("DBG load_config: layer game %s\n", game_path);
+			config_override = 1;
+			config_game_filter = config_has_key(buf, "scale_filter");
+			config_read(buf);
+			free(buf);
+		}
+	} else if (access(sys_path, F_OK) == 0) {
+		config_override = config_game_filter = 1;   /* no content: both names are the one file, as before */
+	}
+
+	hotkeys_resolve();
 	plat_reinit();
 }
 
 void load_config_keys(void)
 {
-	char *config = NULL;
-	int kcount = 0;
+	char sys_path[MAX_PATH], game_path[MAX_PATH];
+	char *sys_buf, *game_buf = NULL;
+	int kcount = 0, applied = 0;
 	const int *defbinds = NULL;
 
-	alloc_config_buffer(&config);
+	/* Binds are layered like the settings: the system file first, then the game file.  A config
+	 * with no "binddev = " section (a sparse override written by FrogUI) leaves the binds from the
+	 * layer below untouched; "Save config" files carry the section, so they replace it as before. */
+	config_file_name(sys_path, MAX_PATH, 0);
+	config_file_name(game_path, MAX_PATH, 1);
+	sys_buf = read_cfg_file(sys_path);
+	if (strcmp(game_path, sys_path) != 0)
+		game_buf = read_cfg_file(game_path);
 
-	if (config) {
-		config_read_keys(config);
-		free(config);
+	if (sys_buf && strstr(sys_buf, "binddev = ")) {
+		config_read_keys(sys_buf);
+		applied = 1;
+	}
+	if (game_buf && strstr(game_buf, "binddev = ")) {
+		config_read_keys(game_buf);
+		applied = 1;
+	}
+	free(sys_buf);
+	free(game_buf);
 
+	if (applied) {
 		/* Force input device 0 menu to be bound to the default key */
 		in_get_config(0, IN_CFG_BIND_COUNT, &kcount);
 		defbinds = in_get_dev_def_binds(0);
@@ -679,7 +790,7 @@ int remove_config(int is_game) {
 	config_file_name(config_filename, MAX_PATH, is_game);
 	ret = remove(config_filename);
 	if (ret == 0)
-		config_override = 0;
+		config_override = config_game_filter = 0;
 
 	return ret;
 }
@@ -1023,7 +1134,8 @@ static int rewind_held(void) {
 	extern volatile uint32_t sf3000_keys_filtered;
 	if (!sf3000_keys_ptr) return 0;
 	uint32_t r = sf3000_keys_filtered;  /* race-filtered */
-	return (r & ((1u << 0) | (1u << 14))) == ((1u << 0) | (1u << 14)); /* SELECT+B */
+	if (!hotkey_mask[HK_REWIND]) return 0;
+	return (r & hotkey_mask[HK_REWIND]) == hotkey_mask[HK_REWIND];   /* default SELECT+B */
 }
 #endif
 
