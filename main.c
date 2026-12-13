@@ -54,6 +54,9 @@ char core_name[MAX_PATH];
 int config_override = 0;
 int g_debug_frame = 0;
 static int g_stock_battery = 1; /* SF3000 cubevol indicator; harmless elsewhere */
+static int g_battery_indicator = 1; /* "battery_indicator" setting: 0 hides the indicator in menus */
+static int g_battery_warn = 0;      /* "battery_warn" setting: in-game low-battery warning at <= N%, 0 = off */
+static int g_battery_warn_shown;    /* stock glyph currently revealed by the warning */
 static int content_restart_requested;
 static char restart_core_path[MAX_PATH];
 static char restart_content_path[MAX_PATH];
@@ -176,9 +179,13 @@ static void load_frogui_settings(void) {
 	g_quick_resume     = frogui_setting_is("auto_resume", "on");
 	g_autosave_autoload = frogui_setting_is("autosave_autoload", "on");
 	g_stock_battery    = !frogui_setting_is("stock_battery", "off");
+	g_battery_indicator = !frogui_setting_is("battery_indicator", "off");
+	g_battery_warn     = frogui_setting_int("battery_warn", 0);
+	if (g_battery_warn < 0) g_battery_warn = 0;
+	if (g_battery_warn > 100) g_battery_warn = 100;
 	g_brightness       = frogui_setting_int("brightness", -1);   /* applied on game path only */
-	DBG("DBG load_frogui_settings: quick_resume=%d autosave_autoload=%d stock_battery=%d\n",
-	        g_quick_resume, g_autosave_autoload, g_stock_battery);
+	DBG("DBG load_frogui_settings: quick_resume=%d autosave_autoload=%d stock_battery=%d battery_indicator=%d battery_warn=%d\n",
+	        g_quick_resume, g_autosave_autoload, g_stock_battery, g_battery_indicator, g_battery_warn);
 }
 static int read_last_game(char *core, size_t cs, char *rom, size_t rs) {
 	FILE *f = fopen(LAST_GAME_FILE, "r");
@@ -484,15 +491,56 @@ static void fb1_blank(int blank) {
 	}
 	fb1_clear();
 }
+/* Low-battery warning during play: fb1 is the primary buffer for it. fb1 is
+ * the panel's native buffer (480x854 portrait on the SF3500, glyph stored
+ * rotated), so fb1_glyph.h locates cubevol's real glyph rectangle, remembers
+ * it, and draws the warning into exactly that spot with the matching rotation.
+ * The pixels underneath are saved and put back when the warning goes away. */
+#define FB1G_LOG(...) dbg_log("DBG " __VA_ARGS__)
+#include "fb1_glyph.h"
+
+/* Show at <= g_battery_warn% while discharging; hide again 3 points above that
+ * (or on charge) so it doesn't flicker at the edge. Polled by the run loop
+ * (~every 5s); the ADC read is cached and cheap. While shown it is redrawn on
+ * every poll, which also repaints over any cubevol tick that lands on it. */
+static void battery_warn_poll(void) {
+	if (g_battery_warn <= 0) return;
+	int charging = 0, pct = picoarch_battery_pct(&charging);
+	if (pct < 0) return;
+	int want = g_battery_warn_shown;
+	if (charging || pct > g_battery_warn + 3) want = 0;
+	else if (pct <= g_battery_warn) want = 1;
+	if (want && !g_battery_warn_shown && fb1g_hdmi_connected()) {
+		/* fb1 is a fixed portrait panel overlay: nothing sensible to draw on a TV (see fb1_glyph.h) */
+		static int logged;
+		if (!logged) { logged = 1; dbg_log("DBG battery_warn: HDMI connected, fb1 warning skipped\n"); }
+		return;
+	}
+	if (want) {
+		if (g_stock_battery && !g_battery_warn_shown) fb1_set_visible(1);  /* plane is blanked in stock mode */
+		if (!fb1g_draw(pct) && !g_battery_warn_shown)
+			dbg_log("DBG battery_warn: no glyph rectangle known, cannot draw warning\n");
+	} else if (g_battery_warn_shown) {
+		fb1g_undraw();
+		if (g_stock_battery) fb1_set_visible(0);
+	}
+	if (want != g_battery_warn_shown)
+		dbg_log("DBG battery_warn: pct=%d charging=%d threshold=%d -> %s\n", pct, charging, g_battery_warn, want ? "SHOW" : "hide");
+	g_battery_warn_shown = want;
+}
 static void fb1_menu_enter(void) {
 	if (g_is_frogui) return;
-	if (g_stock_battery) fb1_set_visible(1);
+	if (g_stock_battery && g_battery_indicator) fb1_set_visible(1);
+	/* Custom mode: the menu draws its own glyph, so take the warning glyph down
+	 * for the duration (battery_warn_poll() redraws it on exit). */
+	if (!g_stock_battery && g_battery_warn_shown) { fb1g_undraw(); g_battery_warn_shown = 0; }
 	/* Filter is locked per-process (set from FrogUI settings at startup);
 	 * no need to track or react to filter changes mid-game. */
 }
 static void fb1_menu_exit(void) {
 	if (g_is_frogui) return;
-	if (g_stock_battery) fb1_set_visible(0);
+	if (g_stock_battery) fb1_set_visible(g_battery_warn_shown);
+	battery_warn_poll();
 }
 
 void set_defaults(void)
@@ -1168,9 +1216,11 @@ int main(int argc, char **argv) {
 
 	/* Hide cubevol's battery/volume OSD (/dev/fb1) during gameplay. Skipped
 	 * for FrogUI (the menu core) so the menu still shows battery. */
+	fb1g_locate();   /* remember cubevol's glyph rectangle before anything clears it (logged, cached in /tmp) */
 	if (!g_is_frogui) {
 		if (g_stock_battery) fb1_set_visible(0);
 		else fb1_blank(1);
+		battery_warn_poll();
 	}
 
 	load_config_keys();
@@ -1233,7 +1283,11 @@ int main(int argc, char **argv) {
 		 * effectively zero in-game cost. */
 		if (!g_is_frogui && !g_stock_battery) {
 			static unsigned fb1_fc = 0;
-			if ((++fb1_fc % 3600) == 0) fb1_clear();
+			if ((++fb1_fc % 3600) == 0 && !g_battery_warn_shown) fb1_clear();
+		}
+		if (!g_is_frogui && g_battery_warn > 0) {
+			static unsigned warn_fc = 0;
+			if ((++warn_fc % 300) == 0) battery_warn_poll();
 		}
 #endif
 	} while (!should_quit);
@@ -1265,8 +1319,9 @@ int quit(int code) {
 	}
 #endif
 	core_unload();
+	if (g_battery_warn_shown) { fb1g_undraw(); g_battery_warn_shown = 0; }
 	/* Preserve and reveal cubevol's stock indicator across the exec back to FrogUI. */
-	if (g_stock_battery) fb1_set_visible(1);
+	if (g_stock_battery) fb1_set_visible(1);   /* FrogUI hides the glyph itself when "Battery Indicator" is off */
 	else fb1_clear();
 	fb1_blank(0);   /* restore OSD overlay; next process re-blanks if needed */
 
