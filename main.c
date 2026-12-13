@@ -1129,6 +1129,34 @@ static int rewind_back(void) {
 	return 1;
 }
 
+#ifdef PLATFORM_SF3000
+/* Steady-state frame statistics: one picoarch.log line per 300 frames with the time spent in
+ * retro_run and in the video flip, how many frames took longer than 1/60 s, and how many audio
+ * ring underruns/overruns happened in the window.  Cheap (two clock reads per frame). */
+static unsigned long long st_now_us(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (unsigned long long)ts.tv_sec * 1000000ull + (unsigned long long)(ts.tv_nsec / 1000);
+}
+static void st_frame(unsigned long long run_us, unsigned long long flip_us) {
+	static unsigned long long run_sum, run_max, flip_sum, flip_max;
+	static unsigned n, late, u0, o0;
+	extern void sf3000_audio_counters(unsigned *, unsigned *);
+	run_sum += run_us;  if (run_us > run_max) run_max = run_us;
+	flip_sum += flip_us; if (flip_us > flip_max) flip_max = flip_us;
+	if (run_us + flip_us > 16700) late++;
+	if (++n >= 300) {
+		unsigned u, o;
+		sf3000_audio_counters(&u, &o);
+		DBG("DBG frame stats: core=%s run avg=%llu max=%llu us, flip avg=%llu max=%llu us, late=%u/300, audio underruns +%u overruns +%u\n",
+		    core_name, run_sum / n, run_max, flip_sum / n, flip_max, late, u - u0, o - o0);
+		run_sum = run_max = flip_sum = flip_max = 0;
+		n = late = 0; u0 = u; o0 = o;
+	}
+}
+#endif
+
+
 static int rewind_held(void) {
 	extern volatile uint32_t *sf3000_keys_ptr;
 	extern volatile uint32_t sf3000_keys_filtered;
@@ -1358,6 +1386,8 @@ int main(int argc, char **argv) {
 		adjust_audio();
 		core_frame_time_tick();
 #ifdef PLATFORM_SF3000
+		unsigned long long st_run0 = 0, st_run_us = 0;
+		int st_have = 0;
 		if (g_rw_buf && rewind_held() && rewind_back()) {
 			current_core.retro_run();          /* render restored frame */
 		} else {
@@ -1368,7 +1398,10 @@ int main(int argc, char **argv) {
 				DBG("DBG retro_run begin pid=%d n=%u core=%s quit=%d\n", getpid(), sf_run_n + 1, core_name, should_quit);
 			++sf_run_n;
 			#endif
+			st_run0 = st_now_us();
 			current_core.retro_run();
+			st_run_us = st_now_us() - st_run0;
+			st_have = 1;
 			/* capture every REWIND_INTERVAL frames — per-frame serialize is too
 			 * heavy (chops audio) and drains the ring too fast. */
 			if (g_rw_buf && (++rw_fc % REWIND_INTERVAL) == 0)
@@ -1377,9 +1410,13 @@ int main(int argc, char **argv) {
 #else
 		current_core.retro_run();
 #endif
+#ifdef PLATFORM_SF3000
+		unsigned long long st_flip0 = st_have ? st_now_us() : 0;
+#endif
 		if (!should_quit)
 			plat_video_flip();
 #ifdef PLATFORM_SF3000
+		if (st_have && !g_is_frogui) st_frame(st_run_us, st_now_us() - st_flip0);
 		/* Pace once per EMULATED frame (not per present) — frameskipping cores
 		 * (mame2000) otherwise run their skipped frames unpaced -> too fast. */
 		if (!g_is_frogui) {
