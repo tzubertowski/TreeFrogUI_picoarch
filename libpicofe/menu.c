@@ -635,7 +635,7 @@ static void menu_draw_begin(int need_bg, int no_borders)
 
 /* Battery indicator in the pause menu (matches FrogUI's). Reads the raw ADC
  * nodes cubevol uses: /dev/check_adc1 = battery byte, /dev/check_adc2 = charging.
- * Same default curve as FrogUI (breakpoints 64/153/180 -> 0/50/100). */
+ * Same curve as FrogUI (tf_batt_raw_to_pct, anchored on cubevol's bar thresholds). */
 /* battery = /dev/check_adc1, charge detect = /dev/check_adc5 (adc5 ~0 idle,
  * ~140 charging; adc2 doesn't exist on these devices). Persistent O_RDWR fds -
  * these nodes are flaky when reopened per poll. */
@@ -662,12 +662,8 @@ int picoarch_battery_pct(int *charging)
 		cached_chg = tf_charging_sample(menu_adc_read, cached_chg, &a5);   /* cubevol's rule, see battery_charge.h */
 		tf_charge_log("picoarch", a1, a5, cached_chg);
 		cached = -1;
-		if (a1 >= 0) {
-			if (a1 <= 64) cached = 0;
-			else if (a1 <= 153) cached = (a1 - 64) * 50 / (153 - 64);
-			else if (a1 < 180) cached = 50 + (a1 - 153) * 50 / (180 - 153);
-			else cached = 100;
-		}
+		if (a1 >= 0)
+			cached = tf_batt_raw_to_pct(a1);   /* anchored on cubevol's bar thresholds (battery_charge.h) */
 		tf_fake_battery(&cached, &cached_chg);   /* test hook: no-op unless built with -DTF_FAKE_BATTERY */
 	}
 	*charging = cached_chg;
@@ -710,6 +706,26 @@ static int menu_battery_warning_active(void)
 	if (cached <= 0) return 0;
 	int charging, pct = picoarch_battery_pct(&charging);
 	return pct >= 0 && !charging && pct <= cached;
+}
+
+static int menu_battery_percent_on(void)
+{
+	static int cached = -1;
+	if (cached < 0)
+		cached = frogui_setting_is("battery_percent", "on");
+	return cached;
+}
+
+static int menu_battery_pct_color(void)
+{
+	static int cached = -1;
+	if (cached < 0) {
+		int i;
+		cached = 0;
+		for (i = 1; i < TF_PCT_COLOR_COUNT; i++)
+			if (frogui_setting_is("battery_percent_color", tf_pct_color_name(i))) cached = i;
+	}
+	return cached;
 }
 
 /* PNG indicator images (battery_img.h): decoder + opacity setting. */
@@ -760,6 +776,17 @@ static void menu_draw_battery(void)
 	else
 		fillc = charging ? 0x2FE6 : ((pct <= 15) ? 0xF800 : 0x2FE6);   /* standard green, red when critical */
 	if (x < 0 || y + bh >= g_menuscreen_h) return;
+	if (menu_battery_percent_on()) {   /* "NN%" left of the glyph, centred on it */
+		char txt[8];
+		int ready = menu_font_ready();
+		int tw, th;
+		snprintf(txt, sizeof txt, "%d%%", pct);
+		tw = ready ? menu_font_measure(txt) : (int)strlen(txt) * me_sfont_w;
+		th = ready ? menu_font_height() : 8 * (me_sfont_w / 6);
+		if (x - 4 - tw >= 0)
+			smalltext_out16_(x - 4 - tw, y + bh / 2 - th / 2, txt,
+			                 tf_pct_color_rgb(menu_battery_pct_color(), out));
+	}
 	{   /* image set from frogui/battery/ if present (opacity-adjustable) */
 		int fam, segs;
 		tf_batt_pick(menu_battery_color_mode(), charging, pct, &fam, &segs);
