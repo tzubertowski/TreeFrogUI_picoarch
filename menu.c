@@ -845,12 +845,12 @@ static int key_config_loop_wrap(int id, int keys)
 const char *config_label(int id, int *offs) {
 	return config_override
 		? tr_or("pico.config.loaded_game", "Loaded: game config")
-		: tr_or("pico.config.loaded_global", "Loaded: global config");
+		: tr_or("pico.config.loaded_global", "Loaded: system config");
 }
 
 static menu_entry e_menu_config_options[] =
 {
-	mee_cust_nosave  ("Save global config",       MA_OPT_SAVECFG,      mh_savecfg, mgn_saveloadcfg),
+	mee_cust_nosave  ("Save system config",       MA_OPT_SAVECFG,      mh_savecfg, mgn_saveloadcfg),
 	mee_cust_nosave  ("Save game config",         MA_OPT_SAVECFG_GAME, mh_savecfg, mgn_saveloadcfg),
 	mee_handler_id_h ("Delete game config",       MA_OPT_RMCFG_GAME,   mh_rmcfg,   h_rm_config_game),
 	mee_handler_h    ("Restore defaults",         mh_restore_defaults, h_restore_def),
@@ -956,7 +956,7 @@ static void menu_localize(void)
 	e_menu_video_options[10].name = tr_or("pico.video.sharpness", "Sharpness");
 	e_menu_video_options[11].name = tr_or("pico.video.volume", "Volume %");
 #endif
-	e_menu_config_options[0].name = tr_or("pico.config.save_global", "Save global config");
+	e_menu_config_options[0].name = tr_or("pico.config.save_global", "Save system config");
 	e_menu_config_options[1].name = tr_or("pico.config.save_game", "Save game config");
 	e_menu_config_options[2].name = tr_or("pico.config.delete_game", "Delete game config");
 	e_menu_config_options[3].name = tr_or("pico.config.restore_defaults", "Restore defaults");

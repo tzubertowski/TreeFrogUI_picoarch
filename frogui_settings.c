@@ -47,3 +47,25 @@ int frogui_setting_int(const char *key, int def)
 		return def;
 	return atoi(v);
 }
+
+/* TEST HOOK, compiled out unless built with -DTF_FAKE_BATTERY: fake the battery level for testing the
+ * low-battery warning and the charging look.  /mnt/sdcard/frogui/battery_fake.txt holds "<pct> [charging]";
+ * it is re-read at every battery sample, so editing the file takes effect within ~5 s.  Normal builds
+ * ignore the file (the function then reports "not faked"). */
+int tf_fake_battery(int *pct, int *charging)
+{
+#ifdef TF_FAKE_BATTERY
+	FILE *f = fopen("/mnt/sdcard/frogui/battery_fake.txt", "r");
+	int p = -1, c = 0, n;
+	if (!f) return 0;
+	n = fscanf(f, "%d %d", &p, &c);
+	fclose(f);
+	if (n < 1 || p < 0 || p > 100) return 0;
+	*pct = p;
+	*charging = (n >= 2 && c) ? 1 : 0;
+	return 1;
+#else
+	(void)pct; (void)charging;
+	return 0;
+#endif
+}

@@ -26,6 +26,9 @@
 #include "plat.h"
 #include "posix.h"
 #include "frogui_settings.h"
+#include "battery_charge.h"
+#include "battery_img.h"
+#include <libpng16/png.h>
 #include "i18n.h"
 
 #if defined(__GNUC__) && __GNUC__ >= 7
@@ -632,7 +635,7 @@ static void menu_draw_begin(int need_bg, int no_borders)
 
 /* Battery indicator in the pause menu (matches FrogUI's). Reads the raw ADC
  * nodes cubevol uses: /dev/check_adc1 = battery byte, /dev/check_adc2 = charging.
- * Same default curve as FrogUI (breakpoints 64/153/180 -> 0/50/100). */
+ * Same curve as FrogUI (tf_batt_raw_to_pct, anchored on cubevol's bar thresholds). */
 /* battery = /dev/check_adc1, charge detect = /dev/check_adc5 (adc5 ~0 idle,
  * ~140 charging; adc2 doesn't exist on these devices). Persistent O_RDWR fds -
  * these nodes are flaky when reopened per poll. */
@@ -647,7 +650,7 @@ static int menu_adc_read(int slot)
 	lseek(fd[slot], 0, SEEK_SET);
 	return (read(fd[slot], &b, 1) == 1) ? b : -1;
 }
-static int menu_battery_pct(int *charging)
+int picoarch_battery_pct(int *charging)
 {
 	/* Re-read ~every 5s (menu redraws often); ADC changes slowly. */
 	static int cached = -1, cached_chg = 0;
@@ -655,15 +658,13 @@ static int menu_battery_pct(int *charging)
 	time_t now = time(NULL);
 	if (cached < 0 || now - last >= 5) {
 		last = now;
-		int a1 = menu_adc_read(0), a5 = menu_adc_read(1);
-		cached_chg = (a5 >= 64) ? 1 : 0;
+		int a1 = menu_adc_read(0), a5 = -1;
+		cached_chg = tf_charging_sample(menu_adc_read, cached_chg, &a5);   /* cubevol's rule, see battery_charge.h */
+		tf_charge_log("picoarch", a1, a5, cached_chg);
 		cached = -1;
-		if (a1 >= 0) {
-			if (a1 <= 64) cached = 0;
-			else if (a1 <= 153) cached = (a1 - 64) * 50 / (153 - 64);
-			else if (a1 < 180) cached = 50 + (a1 - 153) * 50 / (180 - 153);
-			else cached = 100;
-		}
+		if (a1 >= 0)
+			cached = tf_batt_raw_to_pct(a1);   /* anchored on cubevol's bar thresholds (battery_charge.h) */
+		tf_fake_battery(&cached, &cached_chg);   /* test hook: no-op unless built with -DTF_FAKE_BATTERY */
 	}
 	*charging = cached_chg;
 	return cached;
@@ -688,10 +689,76 @@ static int menu_stock_battery_indicator(void)
 	return cached;
 }
 
+static int menu_battery_indicator_on(void)
+{
+	static int cached = -1;
+	if (cached < 0)
+		cached = !frogui_setting_is("battery_indicator", "off");
+	return cached;
+}
+
+/* Low-battery warning (battery_warn=N): the glyph shows even with the indicator off. */
+static int menu_battery_warning_active(void)
+{
+	static int cached = -2;
+	if (cached == -2)
+		cached = frogui_setting_int("battery_warn", 0);
+	if (cached <= 0) return 0;
+	int charging, pct = picoarch_battery_pct(&charging);
+	return pct >= 0 && !charging && pct <= cached;
+}
+
+static int menu_battery_percent_on(void)
+{
+	static int cached = -1;
+	if (cached < 0)
+		cached = frogui_setting_is("battery_percent", "on");
+	return cached;
+}
+
+static int menu_battery_pct_color(void)
+{
+	static int cached = -1;
+	if (cached < 0) {
+		int i;
+		cached = 0;
+		for (i = 1; i < TF_PCT_COLOR_COUNT; i++)
+			if (frogui_setting_is("battery_percent_color", tf_pct_color_name(i))) cached = i;
+	}
+	return cached;
+}
+
+/* PNG indicator images (battery_img.h): decoder + opacity setting. */
+static unsigned char *menu_batt_decode(const char *path, int *w, int *h)
+{
+	png_image img;
+	memset(&img, 0, sizeof img);
+	img.version = PNG_IMAGE_VERSION;
+	if (!png_image_begin_read_from_file(&img, path)) return NULL;
+	if (img.width > TF_BATT_MAXDIM || img.height > TF_BATT_MAXDIM) { png_image_free(&img); return NULL; }
+	img.format = PNG_FORMAT_RGBA;
+	unsigned char *buf = (unsigned char *)malloc(PNG_IMAGE_SIZE(img));
+	if (!buf || !png_image_finish_read(&img, NULL, buf, 0, NULL)) { png_image_free(&img); free(buf); return NULL; }
+	*w = (int)img.width; *h = (int)img.height;
+	return buf;
+}
+
+static int menu_battery_opacity(void)
+{
+	static int cached = -1;
+	if (cached < 0) {
+		cached = frogui_setting_int("battery_opacity", 100);
+		if (cached < 20) cached = 20;
+		if (cached > 100) cached = 100;
+	}
+	return cached;
+}
+
 static void menu_draw_battery(void)
 {
+	if (!menu_battery_indicator_on() && !menu_battery_warning_active()) return;
 	if (menu_stock_battery_indicator()) return;
-	int charging, pct = menu_battery_pct(&charging);
+	int charging, pct = picoarch_battery_pct(&charging);
 	if (pct < 0) return;
 	if (pct > 100) pct = 100;
 	unsigned short *fb = (unsigned short *)g_menuscreen_ptr;
@@ -707,8 +774,33 @@ static void menu_draw_battery(void)
 	if (menu_battery_color_mode())
 		fillc = charging ? 0x2FE6 : (pct >= 70) ? 0x2FE6 : (pct >= 30) ? 0x041F : 0xF800;
 	else
-		fillc = charging ? 0x2FE6 : ((pct <= 15) ? 0xF800 : out);
+		fillc = charging ? 0x2FE6 : ((pct <= 15) ? 0xF800 : 0x2FE6);   /* standard green, red when critical */
 	if (x < 0 || y + bh >= g_menuscreen_h) return;
+	if (menu_battery_percent_on()) {   /* "NN%" left of the glyph, centred on it */
+		char txt[8];
+		int ready = menu_font_ready();
+		int tw, th;
+		snprintf(txt, sizeof txt, "%d%%", pct);
+		tw = ready ? menu_font_measure(txt) : (int)strlen(txt) * me_sfont_w;
+		th = ready ? menu_font_height() : 8 * (me_sfont_w / 6);
+		if (x - 4 - tw >= 0)
+			smalltext_out16_(x - 4 - tw, y + bh / 2 - th / 2, txt,
+			                 tf_pct_color_rgb(menu_battery_pct_color(), out));
+	}
+	{   /* image set from frogui/battery/ if present (opacity-adjustable) */
+		int fam, segs;
+		tf_batt_pick(menu_battery_color_mode(), charging, pct, &fam, &segs);
+		const tf_batt_img *im = tf_batt_get(menu_batt_decode, fam, segs, bw + nub, bh);
+		if (im) { tf_batt_blit565(fb, pp, g_menuscreen_w, g_menuscreen_h, x, y, im, menu_battery_opacity()); return; }
+	}
+	if (charging) {   /* plugged in: stock-style white body, green plug, orange bolt (battery_charge.h) */
+		for (int j = 0; j < bh; j++)
+			for (int i = 0; i < bw + nub; i++) {
+				unsigned c = tf_plug_glyph_px(i, j, bw + nub, bh);
+				if (c) fb[(y+j)*pp+x+i] = tf_rgb565(c);
+			}
+		return;
+	}
 	/* outline */
 	for (int i = 0; i < bw; i++) { fb[y*pp+x+i] = out; fb[(y+bh-1)*pp+x+i] = out; }
 	for (int j = 0; j < bh; j++) { fb[(y+j)*pp+x] = out; fb[(y+j)*pp+x+bw-1] = out; }
@@ -719,7 +811,6 @@ static void menu_draw_battery(void)
 	/* fill */
 	int inner = bw - 2*pad, fwid = inner*pct/100; if (fwid < 0) fwid = 0; if (fwid > inner) fwid = inner;
 	for (int j = pad; j < bh-pad; j++) for (int i = 0; i < fwid; i++) fb[(y+j)*pp+x+pad+i] = fillc;
-	if (charging) { int cx = x+bw/2; for (int j = pad; j < bh-pad; j++) fb[(y+j)*pp+cx + ((j<bh/2)?-1:1)] = 0xFFFF; }
 }
 
 static void menu_draw_end(void)

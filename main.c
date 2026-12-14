@@ -52,8 +52,12 @@ bool should_quit = false;
 unsigned current_audio_buffer_size;
 char core_name[MAX_PATH];
 int config_override = 0;
+int config_game_filter = 0;
 int g_debug_frame = 0;
 static int g_stock_battery = 1; /* SF3000 cubevol indicator; harmless elsewhere */
+static int g_battery_indicator = 1; /* "battery_indicator" setting: 0 hides the indicator in menus */
+static int g_battery_warn = 0;      /* "battery_warn" setting: in-game low-battery warning at <= N%, 0 = off */
+static int g_battery_warn_shown;    /* stock glyph currently revealed by the warning */
 static int content_restart_requested;
 static char restart_core_path[MAX_PATH];
 static char restart_content_path[MAX_PATH];
@@ -165,9 +169,11 @@ static void apply_brightness(int level) {
 }
 static void load_frogui_settings(void) {
 	/* filter: FrogUI's choice is only the DEFAULT: if this game has its own
-	 * config (config_override), its in-menu Filter choice wins, so don't
-	 * clobber it here. sharp has no FrogUI keyword — per-game only. */
-	if (!config_override) {
+	 * config that sets scale_filter (config_game_filter), its in-menu Filter
+	 * choice wins, so don't clobber it here.  A sparse game config written by
+	 * FrogUI has no scale_filter key and must not freeze the filter.
+	 * sharp has no FrogUI keyword — per-game only. */
+	if (!config_game_filter) {
 		if (frogui_setting_is("filter", "bilinear"))     scale_filter = SCALE_FILTER_BILINEAR;
 		else if (frogui_setting_is("filter", "nearest")) scale_filter = SCALE_FILTER_NEAREST;
 	}
@@ -176,9 +182,13 @@ static void load_frogui_settings(void) {
 	g_quick_resume     = frogui_setting_is("auto_resume", "on");
 	g_autosave_autoload = frogui_setting_is("autosave_autoload", "on");
 	g_stock_battery    = !frogui_setting_is("stock_battery", "off");
+	g_battery_indicator = !frogui_setting_is("battery_indicator", "off");
+	g_battery_warn     = frogui_setting_int("battery_warn", 0);
+	if (g_battery_warn < 0) g_battery_warn = 0;
+	if (g_battery_warn > 100) g_battery_warn = 100;
 	g_brightness       = frogui_setting_int("brightness", -1);   /* applied on game path only */
-	DBG("DBG load_frogui_settings: quick_resume=%d autosave_autoload=%d stock_battery=%d\n",
-	        g_quick_resume, g_autosave_autoload, g_stock_battery);
+	DBG("DBG load_frogui_settings: quick_resume=%d autosave_autoload=%d stock_battery=%d battery_indicator=%d battery_warn=%d\n",
+	        g_quick_resume, g_autosave_autoload, g_stock_battery, g_battery_indicator, g_battery_warn);
 }
 static int read_last_game(char *core, size_t cs, char *rom, size_t rs) {
 	FILE *f = fopen(LAST_GAME_FILE, "r");
@@ -484,24 +494,65 @@ static void fb1_blank(int blank) {
 	}
 	fb1_clear();
 }
+/* Low-battery warning during play: fb1 is the primary buffer for it. fb1 is
+ * the panel's native buffer (480x854 portrait on the SF3500, glyph stored
+ * rotated), so fb1_glyph.h locates cubevol's real glyph rectangle, remembers
+ * it, and draws the warning into exactly that spot with the matching rotation.
+ * The pixels underneath are saved and put back when the warning goes away. */
+#define FB1G_LOG(...) dbg_log("DBG " __VA_ARGS__)
+#include "fb1_glyph.h"
+
+/* Show at <= g_battery_warn% while discharging; hide again 3 points above that
+ * (or on charge) so it doesn't flicker at the edge. Polled by the run loop
+ * (~every 5s); the ADC read is cached and cheap. While shown it is redrawn on
+ * every poll, which also repaints over any cubevol tick that lands on it. */
+static void battery_warn_poll(void) {
+	if (g_battery_warn <= 0) return;
+	int charging = 0, pct = picoarch_battery_pct(&charging);
+	if (pct < 0) return;
+	int want = g_battery_warn_shown;
+	if (charging || pct > g_battery_warn + 3) want = 0;
+	else if (pct <= g_battery_warn) want = 1;
+	if (want && !g_battery_warn_shown && fb1g_hdmi_connected()) {
+		/* fb1 is a fixed portrait panel overlay: nothing sensible to draw on a TV (see fb1_glyph.h) */
+		static int logged;
+		if (!logged) { logged = 1; dbg_log("DBG battery_warn: HDMI connected, fb1 warning skipped\n"); }
+		return;
+	}
+	if (want) {
+		if (g_stock_battery && !g_battery_warn_shown) fb1_set_visible(1);  /* plane is blanked in stock mode */
+		if (!fb1g_draw(pct) && !g_battery_warn_shown)
+			dbg_log("DBG battery_warn: no glyph rectangle known, cannot draw warning\n");
+	} else if (g_battery_warn_shown) {
+		fb1g_undraw();
+		if (g_stock_battery) fb1_set_visible(0);
+	}
+	if (want != g_battery_warn_shown)
+		dbg_log("DBG battery_warn: pct=%d charging=%d threshold=%d -> %s\n", pct, charging, g_battery_warn, want ? "SHOW" : "hide");
+	g_battery_warn_shown = want;
+}
 static void fb1_menu_enter(void) {
 	if (g_is_frogui) return;
-	if (g_stock_battery) fb1_set_visible(1);
+	if (g_stock_battery && g_battery_indicator) fb1_set_visible(1);
+	/* Custom mode: the menu draws its own glyph, so take the warning glyph down
+	 * for the duration (battery_warn_poll() redraws it on exit). */
+	if (!g_stock_battery && g_battery_warn_shown) { fb1g_undraw(); g_battery_warn_shown = 0; }
 	/* Filter is locked per-process (set from FrogUI settings at startup);
 	 * no need to track or react to filter changes mid-game. */
 }
 static void fb1_menu_exit(void) {
 	if (g_is_frogui) return;
-	if (g_stock_battery) fb1_set_visible(0);
+	if (g_stock_battery) fb1_set_visible(g_battery_warn_shown);
+	battery_warn_poll();
 }
 
-void set_defaults(void)
+/* The built-in defaults of the generic (config file) keys.  Shared with the sparse "Save config"
+ * writer, which needs them to know what a config file would inherit. */
+static void set_generic_defaults(void)
 {
 	show_fps = 0;
 	show_cpu = 0;
-	show_hud = 1;
 	limit_frames = 1;
-	enable_audio = 1;
 	ff_enabled = 0;       /* off by default; enable per-core in the menu */
 	rewind_enabled = 0;   /* off by default; reserves RAM + slows frames when on */
 	audio_mono = 0;       /* keep core stereo channels separate by default */
@@ -509,8 +560,15 @@ void set_defaults(void)
 	scale_size = SCALE_SIZE_ASPECT;  /* default: aspect — integer & full are slower on the HW scaler */
 	aspect_ratio_mode = 1;           /* Native (merged Aspect-ratio control default) */
 	scale_filter = SCALE_FILTER_NEAREST;
-	scale_effect = default_scale_effect;
 	optimize_text = 1;
+}
+
+void set_defaults(void)
+{
+	set_generic_defaults();
+	show_hud = 1;
+	enable_audio = 1;
+	scale_effect = default_scale_effect;
 	// max_upscale = 8;
 	
 	scale_update_scaler();
@@ -527,20 +585,79 @@ void set_defaults(void)
 	options_update_changed();
 }
 
+#define TF_GLOBAL_CFG "/mnt/sdcard/frogui/global.cfg"
+static char *read_cfg_file(const char *path);
+
+/* What the generic keys would be if the file being saved did not exist: built-in defaults, then
+ * global.cfg, and for a game file also the system file.  The live values are restored afterwards. */
+static void config_baseline(int is_game, uint32_t *out)
+{
+	size_t n = config_generic_count();
+	uint32_t *live = malloc(n * sizeof(*live));
+	uint32_t sharpness_live = sf3000_sharpness;
+	char sys_path[MAX_PATH];
+	char *buf;
+
+	if (!live) {
+		config_generic_get(out);   /* no memory: baseline = live, i.e. only pre-existing keys get written */
+		config_hotkey_baseline_clear();
+		return;
+	}
+	config_generic_get(live);
+	set_generic_defaults();
+	sf3000_sharpness = 0;
+	config_hotkey_baseline_clear();
+	if (!g_is_frogui && (buf = read_cfg_file(TF_GLOBAL_CFG))) {
+		config_read_generic(buf);
+		config_hotkey_baseline_read(buf);
+		free(buf);
+	}
+	if (is_game) {
+		config_file_name(sys_path, MAX_PATH, 0);
+		if ((buf = read_cfg_file(sys_path))) {
+			config_read_generic(buf);
+			config_hotkey_baseline_read(buf);
+			free(buf);
+		}
+	}
+	config_generic_get(out);
+	config_generic_set(live);
+	sf3000_sharpness = sharpness_live;
+	free(live);
+}
+
+/* "Save config" / "Save global config" (the system file).  Sparse: the generic keys (aspect, FPS,
+ * sharpness, ...) are written only when they differ from what the layers below would give, or
+ * when the file already had them; core options and button binds are always written, since they
+ * belong to the core.  So saving a palette no longer pins every inherited setting. */
 int save_config(int is_game)
 {
 	char config_filename[MAX_PATH];
 	FILE *config_file;
+	char *existing;
+	size_t n = config_generic_count();
+	uint32_t *base = malloc(n * sizeof(*base));
+	int filter_idx = config_generic_index("scale_filter");
 
 	config_file_name(config_filename, MAX_PATH, is_game);
 	DBG("DBG save_config(is_game=%d) → %s\n", is_game, config_filename);
+	if (!base)
+		return -1;
+	existing = read_cfg_file(config_filename);     /* before the file is truncated */
+	config_baseline(is_game, base);
+	/* The filter is chosen by FrogUI and not editable here: never add it, only keep an existing line. */
+	if (filter_idx >= 0)
+		base[filter_idx] = (uint32_t)scale_filter;
+
 	config_file = fopen(config_filename, "wb");
 	if (!config_file) {
 		fprintf(stderr, "Could not write config to %s (errno=%d)\n", config_filename, errno);
+		free(existing);
+		free(base);
 		return -1;
 	}
 
-	config_write(config_file);
+	config_write_sparse(config_file, base, existing);
 	config_write_keys(config_file);
 
 	fflush(config_file);
@@ -548,70 +665,112 @@ int save_config(int is_game)
 	fclose(config_file);
 	DBG("DBG save_config: fclose done\n");
 
-	if (is_game)
+	if (is_game) {
 		config_override = 1;
+		config_game_filter = existing && config_has_key(existing, "scale_filter");
+	}
+	free(existing);
+	free(base);
 
 	return 0;
 }
 
-static void alloc_config_buffer(char **config_ptr) {
-	char config_filename[MAX_PATH];
-	FILE *config_file;
-	size_t length;
-	config_override = 0;
+/* Read a whole file into a NUL-terminated heap buffer (config_find_value() runs strstr() on it;
+ * the old buffer was exactly the file length with no terminator). NULL if missing/unreadable. */
+static char *read_cfg_file(const char *path) {
+	FILE *f = fopen(path, "rb");
+	long length;
+	char *buf;
+	size_t got;
 
-	config_file_name(config_filename, MAX_PATH, 1);
-	DBG("DBG alloc_config_buffer: try game-cfg=%s\n", config_filename);
-	config_file = fopen(config_filename, "rb");
-	if (config_file) {
-		config_override = 1;
-		DBG("DBG alloc_config_buffer: game-cfg HIT\n");
-	} else {
-		config_file_name(config_filename, MAX_PATH, 0);
-		DBG("DBG alloc_config_buffer: try global-cfg=%s\n", config_filename);
-		config_file = fopen(config_filename, "rb");
-		DBG("DBG alloc_config_buffer: global-cfg %s\n", config_file ? "HIT" : "MISS");
+	if (!f)
+		return NULL;
+	if (fseek(f, 0, SEEK_END) != 0 || (length = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0) {
+		fclose(f);
+		return NULL;
 	}
-
-	if (!config_file)
-		return;
-
-	PA_INFO("Loading config from %s\n", config_filename);
-
-	fseek(config_file, 0, SEEK_END);
-	length = ftell(config_file);
-	fseek(config_file, 0, SEEK_SET);
-
-	*config_ptr = calloc(1, length);
-
-	fread(*config_ptr, 1, length, config_file);
-	fclose(config_file);
+	buf = calloc(1, (size_t)length + 1);
+	if (!buf) {
+		fclose(f);
+		return NULL;
+	}
+	got = fread(buf, 1, (size_t)length, f);
+	buf[got] = '\0';
+	fclose(f);
+	return buf;
 }
 
+/* Settings are layered: global.cfg, then the system file, then the game file; a key that is
+ * absent from a later file keeps the earlier value (config_read() skips absent keys).  Files
+ * written by "Save config" hold every key, so for them this is the same as before: the game file
+ * replaces the system file.  global.cfg does not exist unless someone creates it, and is not
+ * applied to FrogUI itself. */
 void load_config(void)
 {
-	char *config = NULL;
-	alloc_config_buffer(&config);
+	char sys_path[MAX_PATH], game_path[MAX_PATH];
+	char *buf;
+	config_override = 0;
+	config_game_filter = 0;
+	hotkeys_clear();
 
-	if (config) {
-		config_read(config);
-		free(config);
+	if (!g_is_frogui && (buf = read_cfg_file(TF_GLOBAL_CFG))) {
+		DBG("DBG load_config: layer global %s\n", TF_GLOBAL_CFG);
+		config_read(buf);
+		free(buf);
 	}
+
+	config_file_name(sys_path, MAX_PATH, 0);
+	if ((buf = read_cfg_file(sys_path))) {
+		DBG("DBG load_config: layer system %s\n", sys_path);
+		config_read(buf);
+		free(buf);
+	}
+
+	config_file_name(game_path, MAX_PATH, 1);
+	if (strcmp(game_path, sys_path) != 0) {
+		if ((buf = read_cfg_file(game_path))) {
+			DBG("DBG load_config: layer game %s\n", game_path);
+			config_override = 1;
+			config_game_filter = config_has_key(buf, "scale_filter");
+			config_read(buf);
+			free(buf);
+		}
+	} else if (access(sys_path, F_OK) == 0) {
+		config_override = config_game_filter = 1;   /* no content: both names are the one file, as before */
+	}
+
+	hotkeys_resolve();
 	plat_reinit();
 }
 
 void load_config_keys(void)
 {
-	char *config = NULL;
-	int kcount = 0;
+	char sys_path[MAX_PATH], game_path[MAX_PATH];
+	char *sys_buf, *game_buf = NULL;
+	int kcount = 0, applied = 0;
 	const int *defbinds = NULL;
 
-	alloc_config_buffer(&config);
+	/* Binds are layered like the settings: the system file first, then the game file.  A config
+	 * with no "binddev = " section (a sparse override written by FrogUI) leaves the binds from the
+	 * layer below untouched; "Save config" files carry the section, so they replace it as before. */
+	config_file_name(sys_path, MAX_PATH, 0);
+	config_file_name(game_path, MAX_PATH, 1);
+	sys_buf = read_cfg_file(sys_path);
+	if (strcmp(game_path, sys_path) != 0)
+		game_buf = read_cfg_file(game_path);
 
-	if (config) {
-		config_read_keys(config);
-		free(config);
+	if (sys_buf && strstr(sys_buf, "binddev = ")) {
+		config_read_keys(sys_buf);
+		applied = 1;
+	}
+	if (game_buf && strstr(game_buf, "binddev = ")) {
+		config_read_keys(game_buf);
+		applied = 1;
+	}
+	free(sys_buf);
+	free(game_buf);
 
+	if (applied) {
 		/* Force input device 0 menu to be bound to the default key */
 		in_get_config(0, IN_CFG_BIND_COUNT, &kcount);
 		defbinds = in_get_dev_def_binds(0);
@@ -631,7 +790,7 @@ int remove_config(int is_game) {
 	config_file_name(config_filename, MAX_PATH, is_game);
 	ret = remove(config_filename);
 	if (ret == 0)
-		config_override = 0;
+		config_override = config_game_filter = 0;
 
 	return ret;
 }
@@ -970,12 +1129,41 @@ static int rewind_back(void) {
 	return 1;
 }
 
+#ifdef PLATFORM_SF3000
+/* Steady-state frame statistics: one picoarch.log line per 300 frames with the time spent in
+ * retro_run and in the video flip, how many frames took longer than 1/60 s, and how many audio
+ * ring underruns/overruns happened in the window.  Cheap (two clock reads per frame). */
+static unsigned long long st_now_us(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (unsigned long long)ts.tv_sec * 1000000ull + (unsigned long long)(ts.tv_nsec / 1000);
+}
+static void st_frame(unsigned long long run_us, unsigned long long flip_us) {
+	static unsigned long long run_sum, run_max, flip_sum, flip_max;
+	static unsigned n, late, u0, o0;
+	extern void sf3000_audio_counters(unsigned *, unsigned *);
+	run_sum += run_us;  if (run_us > run_max) run_max = run_us;
+	flip_sum += flip_us; if (flip_us > flip_max) flip_max = flip_us;
+	if (run_us + flip_us > 16700) late++;
+	if (++n >= 300) {
+		unsigned u, o;
+		sf3000_audio_counters(&u, &o);
+		DBG("DBG frame stats: core=%s run avg=%llu max=%llu us, flip avg=%llu max=%llu us, late=%u/300, audio underruns +%u overruns +%u\n",
+		    core_name, run_sum / n, run_max, flip_sum / n, flip_max, late, u - u0, o - o0);
+		run_sum = run_max = flip_sum = flip_max = 0;
+		n = late = 0; u0 = u; o0 = o;
+	}
+}
+#endif
+
+
 static int rewind_held(void) {
 	extern volatile uint32_t *sf3000_keys_ptr;
 	extern volatile uint32_t sf3000_keys_filtered;
 	if (!sf3000_keys_ptr) return 0;
 	uint32_t r = sf3000_keys_filtered;  /* race-filtered */
-	return (r & ((1u << 0) | (1u << 14))) == ((1u << 0) | (1u << 14)); /* SELECT+B */
+	if (!hotkey_mask[HK_REWIND]) return 0;
+	return (r & hotkey_mask[HK_REWIND]) == hotkey_mask[HK_REWIND];   /* default SELECT+B */
 }
 #endif
 
@@ -1168,9 +1356,11 @@ int main(int argc, char **argv) {
 
 	/* Hide cubevol's battery/volume OSD (/dev/fb1) during gameplay. Skipped
 	 * for FrogUI (the menu core) so the menu still shows battery. */
+	fb1g_locate();   /* remember cubevol's glyph rectangle before anything clears it (logged, cached in /tmp) */
 	if (!g_is_frogui) {
 		if (g_stock_battery) fb1_set_visible(0);
 		else fb1_blank(1);
+		battery_warn_poll();
 	}
 
 	load_config_keys();
@@ -1196,6 +1386,8 @@ int main(int argc, char **argv) {
 		adjust_audio();
 		core_frame_time_tick();
 #ifdef PLATFORM_SF3000
+		unsigned long long st_run0 = 0, st_run_us = 0;
+		int st_have = 0;
 		if (g_rw_buf && rewind_held() && rewind_back()) {
 			current_core.retro_run();          /* render restored frame */
 		} else {
@@ -1206,7 +1398,10 @@ int main(int argc, char **argv) {
 				DBG("DBG retro_run begin pid=%d n=%u core=%s quit=%d\n", getpid(), sf_run_n + 1, core_name, should_quit);
 			++sf_run_n;
 			#endif
+			st_run0 = st_now_us();
 			current_core.retro_run();
+			st_run_us = st_now_us() - st_run0;
+			st_have = 1;
 			/* capture every REWIND_INTERVAL frames — per-frame serialize is too
 			 * heavy (chops audio) and drains the ring too fast. */
 			if (g_rw_buf && (++rw_fc % REWIND_INTERVAL) == 0)
@@ -1215,9 +1410,13 @@ int main(int argc, char **argv) {
 #else
 		current_core.retro_run();
 #endif
+#ifdef PLATFORM_SF3000
+		unsigned long long st_flip0 = st_have ? st_now_us() : 0;
+#endif
 		if (!should_quit)
 			plat_video_flip();
 #ifdef PLATFORM_SF3000
+		if (st_have && !g_is_frogui) st_frame(st_run_us, st_now_us() - st_flip0);
 		/* Pace once per EMULATED frame (not per present) — frameskipping cores
 		 * (mame2000) otherwise run their skipped frames unpaced -> too fast. */
 		if (!g_is_frogui) {
@@ -1233,7 +1432,11 @@ int main(int argc, char **argv) {
 		 * effectively zero in-game cost. */
 		if (!g_is_frogui && !g_stock_battery) {
 			static unsigned fb1_fc = 0;
-			if ((++fb1_fc % 3600) == 0) fb1_clear();
+			if ((++fb1_fc % 3600) == 0 && !g_battery_warn_shown) fb1_clear();
+		}
+		if (!g_is_frogui && g_battery_warn > 0) {
+			static unsigned warn_fc = 0;
+			if ((++warn_fc % 300) == 0) battery_warn_poll();
 		}
 #endif
 	} while (!should_quit);
@@ -1265,8 +1468,9 @@ int quit(int code) {
 	}
 #endif
 	core_unload();
+	if (g_battery_warn_shown) { fb1g_undraw(); g_battery_warn_shown = 0; }
 	/* Preserve and reveal cubevol's stock indicator across the exec back to FrogUI. */
-	if (g_stock_battery) fb1_set_visible(1);
+	if (g_stock_battery) fb1_set_visible(1);   /* FrogUI hides the glyph itself when "Battery Indicator" is off */
 	else fb1_clear();
 	fb1_blank(0);   /* restore OSD overlay; next process re-blanks if needed */
 

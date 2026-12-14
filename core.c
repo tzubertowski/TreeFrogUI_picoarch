@@ -11,6 +11,7 @@
 #include "core.h"
 #include "libpicofe/input.h"
 #include "main.h"
+#include "config.h"
 #include "options.h"
 #include "overrides.h"
 #include "plat.h"
@@ -660,12 +661,17 @@ static void pa_input_poll(void) {
 		static uint32_t prev_raw = 0;   /* for rising-edge combo detection */
 
 		/* Hardware hotkeys: FN or SELECT+START = menu; SELECT+R2 save; SELECT+L2 load; SELECT+R1 fast-forward. */
-		const uint32_t SEL_BIT   = (1u << 0);   /* SELECT = bit 0  */
-		const uint32_t START_BIT = (1u << 3);   /* START  = bit 3  */
+		/* The chords come from hotkey_mask[] (config keys hotkey_*, layered global -> system -> game);
+		 * the defaults are the old hard-coded ones: menu SELECT+START, load SELECT+L2, save SELECT+R2,
+		 * fast-forward SELECT+R1, rewind SELECT+B.  FN alone always opens the menu. */
 		const uint32_t FN_BIT    = (1u << 16);  /* FN     = bit 16 */
-		const uint32_t R1_BIT    = (1u << 11);  /* R1     = bit 11 */
-		const uint32_t L2_BIT    = (1u << 8);   /* L2     = bit 8  */
-		const uint32_t R2_BIT    = (1u << 9);   /* R2     = bit 9  */
+		const uint32_t MENU_M    = hotkey_mask[HK_MENU];
+		const uint32_t SAVE_M    = hotkey_mask[HK_SAVE_STATE];
+		const uint32_t LOAD_M    = hotkey_mask[HK_LOAD_STATE];
+		const uint32_t FF_M      = hotkey_mask[HK_FAST_FORWARD];
+		/* Re-arm on the first (lowest) bit of each latched chord, SELECT for the defaults. */
+		#define HK_LOW(m) ((m) & (0u - (m)))
+		const uint32_t REARM_M   = HK_LOW(MENU_M) | (SAVE_M ? HK_LOW(SAVE_M) : 0) | (LOAD_M ? HK_LOW(LOAD_M) : 0) | FN_BIT;
 
 		/* Fire each combo only on the rising edge (newly fully-pressed this poll),
 		 * else it repeats every frame held. */
@@ -691,7 +697,7 @@ static void pa_input_poll(void) {
 			buttons = sf3000_keys_to_buttons(raw);
 			goto frogui_no_hotkeys;
 		}
-		if (menu_armed && (((raw & (SEL_BIT | START_BIT)) == (SEL_BIT | START_BIT)) || (raw & FN_BIT))) {
+		if (menu_armed && (((raw & MENU_M) == MENU_M) || (raw & FN_BIT))) {
 			menu_armed = 0;
 			menu_off_cnt = 0;
 			handle_emu_action(EACTION_MENU);
@@ -706,23 +712,24 @@ static void pa_input_poll(void) {
 		 * SELECT is held, and a plain edge re-fired the save every flicker → on a
 		 * big-state core (picodrive ~663KB) hundreds of rapid saves exhaust RAM,
 		 * serialize starts faulting, and the console hard-freezes. One per hold. */
-		else if (ss_armed && COMBO_EDGE(SEL_BIT | L2_BIT)) {
+		else if (ss_armed && LOAD_M && COMBO_EDGE(LOAD_M)) {
 			ss_armed = 0;
 			handle_emu_action(EACTION_LOAD_STATE);
 		}
-		else if (ss_armed && COMBO_EDGE(SEL_BIT | R2_BIT)) {
+		else if (ss_armed && SAVE_M && COMBO_EDGE(SAVE_M)) {
 			ss_armed = 0;
 			handle_emu_action(EACTION_SAVE_STATE);
 		}
-		else if (COMBO_EDGE(SEL_BIT | R1_BIT))
-			handle_emu_action(EACTION_TOGGLE_FF);  /* SELECT+R1 = fast-forward */
+		else if (FF_M && COMBO_EDGE(FF_M))
+			handle_emu_action(EACTION_TOGGLE_FF);  /* default SELECT+R1 = fast-forward */
 		#undef COMBO_EDGE
+		#undef HK_LOW
 
 		/* Re-arm the menu only after SELECT has been CONTINUOUSLY released for a
 		 * stretch. A plain "SELECT==0" re-arm let the two-writer bit-flicker (a
 		 * 1-2 poll dropout) re-arm instantly, so the menu strobed open/closed and
 		 * only ever showed one black re-init frame. Require ~8 clean polls. */
-		if (!(raw & (SEL_BIT | FN_BIT))) { if (++menu_off_cnt >= 8) { menu_armed = 1; ss_armed = 1; } }
+		if (!(raw & REARM_M)) { if (++menu_off_cnt >= 8) { menu_armed = 1; ss_armed = 1; } }
 		else menu_off_cnt = 0;
 		prev_raw = raw;
 		/* Game buttons come from the REMAPPABLE bind table (in_update filled
@@ -734,7 +741,7 @@ static void pa_input_poll(void) {
 		if (suppress_menu_buttons) {
 			buttons &= ~((1u << RETRO_DEVICE_ID_JOYPAD_SELECT) |
 			             (1u << RETRO_DEVICE_ID_JOYPAD_START));
-			if (!(raw & (SEL_BIT | START_BIT)))
+			if (!(raw & MENU_M))
 				suppress_menu_buttons = 0;
 		}
 frogui_no_hotkeys: ;

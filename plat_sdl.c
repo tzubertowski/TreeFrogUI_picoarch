@@ -1257,6 +1257,7 @@ static struct audio_frame sf3000_aring[SF3000_ARING_FRAMES];
 static unsigned           sf3000_aring_w = 0;   /* producer: emu thread   */
 static unsigned           sf3000_aring_r = 0;   /* consumer: audio thread */
 static unsigned           sf3000_overruns = 0;
+static volatile unsigned  sf3000_underruns = 0;  /* ring ran dry while playing (starvation) */
 static pthread_mutex_t    sf3000_aring_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t          sf3000_audio_thread;
 static volatile int       sf3000_audio_running = 0;
@@ -1398,6 +1399,7 @@ static void *sf3000_audio_thread_fn(void *unused)
 				primed = 0;
 				short_polls = 0;
 				next_us = 0;
+				sf3000_underruns++;
 			}
 		}
 		pthread_mutex_unlock(&sf3000_aring_mtx);
@@ -2517,6 +2519,11 @@ static double sf3000_content_aspect(void) {
     const struct aspect_def *d = &aspect_defs[m];
     if (d->num > 0) return (double)d->num / d->den;
     return (aspect_ratio > 0.1) ? aspect_ratio : 4.0 / 3.0;   /* Native */
+}
+/* Audio ring counters for the per-300-frame statistics line in main.c. */
+void sf3000_audio_counters(unsigned *under, unsigned *over) {
+    *under = sf3000_underruns;
+    *over  = sf3000_overruns;
 }
 static void sf3000_hw_present_frame(const void *src, int w, int h, int pitch) {
     if (!(sf3000_is_r36sx() && hwdisp_present_direct(src, w, h, pitch)))
