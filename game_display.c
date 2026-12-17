@@ -318,7 +318,7 @@ static int ui_rotation(void)
 {
     unsigned char b[4];
     FILE *f = fopen("/proc/device-tree/hcrtos/rotate/rotate", "rb");
-    if (!f) return 1;
+    if (!f) return -1;
     size_t n = fread(b, 1, sizeof b, f);
     fclose(f);
     if (n != sizeof b) return 1;
