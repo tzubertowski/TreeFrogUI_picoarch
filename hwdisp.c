@@ -285,8 +285,9 @@ static void hwdisp_set_driver_fit(int fit, int force_log) {
 }
 
 /* Edge-sharpen level 0-10 (p4 of fbdev_set_enhance; colours left neutral at 50).
- * Whole-panel DIS post-process — the closest the HW gets to "nearest" (edge
- * peaking, not true point sampling). Applied on change only (it's an ioctl). */
+ * Whole-panel DIS post-process, the closest the HW gets to "nearest" (edge
+ * peaking, not true point sampling). The layer treats 5 as neutral and softens
+ * below it */
 void hwdisp_set_sharpen(int level) {
     if (level < 0) level = 0;
     if (level > 10) level = 10;
@@ -381,6 +382,7 @@ int hwdisp_init(void) {
     }
     if (legacy_display && !sf3000_is_r36sx()) hwdisp_probe_hcfb_scale();
     g_sharpen = -1;   /* force re-apply on the next hwdisp_set_sharpen() */
+    hwdisp_set_sharpen(5);
     sf3000_dump_fb_state("hwdisp_init/post");
     return 0;
 }
@@ -707,6 +709,10 @@ static uint16_t *prescale_int(const void *src, int w, int h, int pitch_bytes,
     return d;
 }
 
+int hwdisp_present_ui(const void *src, int w, int h, int pitch_bytes, int pw, int ph) {
+    return g_active && game_display_present_ui(src, w, h, pitch_bytes, pw, ph);
+}
+
 int hwdisp_present_direct(const void *src, int w, int h, int pitch_bytes) {
     static int s_n = 0;
     int lg = (s_n < 8);
@@ -1015,6 +1021,7 @@ void hwdisp_leave_game(void)
 {
     game_display_leave();
     g_sharpen = game_stock_fit = g_fs_state = g_fs_num = g_fs_den = -1;
+    if (g_active) hwdisp_set_sharpen(5);
 }
 
 void hwdisp_deinit(void) {
