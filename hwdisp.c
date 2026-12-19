@@ -382,7 +382,6 @@ int hwdisp_init(void) {
     }
     if (legacy_display && !sf3000_is_r36sx()) hwdisp_probe_hcfb_scale();
     g_sharpen = -1;   /* force re-apply on the next hwdisp_set_sharpen() */
-    hwdisp_set_sharpen(5);
     sf3000_dump_fb_state("hwdisp_init/post");
     return 0;
 }
@@ -1021,7 +1020,6 @@ void hwdisp_leave_game(void)
 {
     game_display_leave();
     g_sharpen = game_stock_fit = g_fs_state = g_fs_num = g_fs_den = -1;
-    if (g_active) hwdisp_set_sharpen(5);
 }
 
 void hwdisp_deinit(void) {
