@@ -42,6 +42,8 @@ struct ui_frame {
     int w, h, cw, full, r0, r1;
 };
 static struct ui_frame uf;
+static hcfb_enhance_t enh_saved;
+static int enh_have;
 
 void game_display_init(void *driver, int direct)
 {
@@ -247,6 +249,8 @@ void game_display_leave(void)
         restore_ui_view(fb, &saved, &output);
         unlock_video();
     }
+    if (enh_have && fb >= 0) ioctl(fb, HCFBIOSET_ENHANCE, &enh_saved);
+    enh_have = 0;
     if (fb >= 0) close(fb);
     fb = -1;
     free(uf.img);
@@ -316,14 +320,25 @@ fail:
  * quarter turn, 0 for a counter-clockwise one, -1 for anything else. */
 static int ui_rotation(void)
 {
-    unsigned char b[4];
+    unsigned char b[5];
     FILE *f = fopen("/proc/device-tree/hcrtos/rotate/rotate", "rb");
     if (!f) return -1;
     size_t n = fread(b, 1, sizeof b, f);
     fclose(f);
-    if (n != sizeof b) return 1;
+    if (n != 4) return -1;
     unsigned angle = (unsigned)b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3];
     return angle == 270 ? 1 : angle == 90 ? 0 : -1;
+}
+
+/* The launcher is shown with neutral picture enhancement; the previous setting
+ * comes back when the session ends. */
+static void ui_enhance_neutral(void)
+{
+    hcfb_enhance_t e;
+    if (ioctl(fb, HCFBIOGET_ENHANCE, &e) < 0) return;
+    enh_saved = e;
+    e = (hcfb_enhance_t){50, 50, 50, 50, 5, e.cscmode};
+    enh_have = ioctl(fb, HCFBIOSET_ENHANCE, &e) == 0;
 }
 
 static void ui_rotate(struct ui_frame *u, const void *src, int pitch, int r0, int r1)
@@ -383,6 +398,7 @@ int game_display_present_ui(const void *src, int w, int h, int pitch, int pw, in
         ui_native = 1;
         uf.cw = ui_rotation();
         if (uf.cw < 0 || open_game(pw, ph) < 0) goto fail;
+        ui_enhance_neutral();
     }
     if (!surface_w) {
         failed_step = "configure native surface";
