@@ -26,6 +26,19 @@ static uint8_t vram[4 * 1024 * 1024];
 static uint16_t source[750][650];
 static const void *drawn;
 static int drawn_w, drawn_h, drawn_pitch;
+static hcfb_enhance_t enhance = {50, 50, 50, 50, 0, 1};
+static int enhance_sets;
+static unsigned char rotate_prop[8];
+static int rotate_len;
+static uint16_t ui_src[480][900];
+
+FILE *__real_fopen(const char *path, const char *mode);
+FILE *__wrap_fopen(const char *path, const char *mode)
+{
+    if (strcmp(path, "/proc/device-tree/hcrtos/rotate/rotate"))
+        return __real_fopen(path, mode);
+    return rotate_len < 0 || !rotate_len ? NULL : fmemopen(rotate_prop, rotate_len, "rb");
+}
 
 void dbg_log(const char *fmt, ...) { (void)fmt; }
 void video_driver_mutex_lock(void) { assert(!locks++); }
@@ -97,6 +110,11 @@ int __wrap_ioctl(int fd, unsigned long req, ...)
         scale_tuple = *(hcfb_scale_t *)p;
         latch_view();
         ++views;
+        break;
+    case HCFBIOGET_ENHANCE: *(hcfb_enhance_t *)p = enhance; break;
+    case HCFBIOSET_ENHANCE:
+        enhance = *(hcfb_enhance_t *)p;
+        ++enhance_sets;
         break;
     case HCFBIOSET_SET_LEFTTOP_POS:
         if (reject_origin) { reject_origin = 0; return -1; }
@@ -179,6 +197,114 @@ static void check_gb_modes(void *driver, int direct, int portrait)
     assert(!origin.left && !origin.top && !visible.x && !visible.y);
     assert(scale_tuple.h_div == 640 && scale_tuple.v_div == 480);
     assert(scale_tuple.h_mul == (portrait ? 480 : 640) && scale_tuple.v_mul == (portrait ? 854 : 480));
+}
+
+static void set_rotation(unsigned angle, int len)
+{
+    reject_pan = reject_origin = 0;
+    memset(rotate_prop, 0, sizeof rotate_prop);
+    for (int i = 0; i < 4; ++i) rotate_prop[i] = angle >> (24 - 8 * i);
+    rotate_len = len;
+}
+
+static int present_ui(void)
+{
+    return game_display_present_ui(ui_src, 854, 480, sizeof ui_src[0], 854, 480);
+}
+
+/* The page on screen must be the frame turned a quarter, pixel for pixel. */
+static void check_ui_page(int clockwise)
+{
+    assert(var.xres == 480 && var.yres == 854);
+    for (int y = 0; y < 854; ++y) {
+        const uint16_t *row = (const uint16_t *)(vram + (var.yoffset + y) * stride);
+        for (int x = 0; x < 480; ++x)
+            assert(row[x] == (clockwise ? ui_src[479 - x][y] : ui_src[x][853 - y]));
+    }
+}
+
+static void check_ui_session(void *driver, unsigned angle, int clockwise)
+{
+    struct fb_var_screeninfo before = var;
+    rotated = 1;
+    set_rotation(angle, 4);
+    game_display_init(driver, 0);
+    memset(ui_src, 0, sizeof ui_src);
+    enhance = (hcfb_enhance_t){40, 41, 42, 43, 0, 1};
+    int sets = enhance_sets, flips = pans;
+
+    for (int y = 0; y < 480; ++y)
+        for (int x = 0; x < 854; ++x) ui_src[y][x] = (uint16_t)(x * 31 + y * 17 + 1);
+    assert(present_ui());
+    check_ui_page(clockwise);
+    assert(scale_tuple.h_div == 480 && scale_tuple.v_div == 854);
+    assert(scale_tuple.h_mul == 480 && scale_tuple.v_mul == 854);
+    assert(visible.x == 0 && visible.y == 0 && visible.w == 480 && visible.h == 854);
+    assert(enhance.sharpness == 5 && enhance.brightness == 50 && enhance.contrast == 50 &&
+           enhance.saturation == 50 && enhance.hue == 50 && enhance.cscmode == 1);
+    assert(enhance_sets == sets + 1 && pans == flips + 1);
+
+    /* The second page is filled on the next flip; after that an unchanged frame
+     * flips nothing, and every change shows on whichever page is next. */
+    assert(present_ui() && pans == flips + 2);
+    check_ui_page(clockwise);
+    assert(present_ui() && pans == flips + 2);
+    unsigned seed = angle;
+    for (int step = 0; step < 120; ++step) {
+        seed = seed * 1103515245u + 12345u;
+        int kind = (seed >> 16) % 4, x = (seed >> 3) % 854, y = (seed >> 9) % 480;
+        if (kind == 0) {
+            /* no change */
+        } else if (kind == 1) {
+            ui_src[y][x] = (uint16_t)seed;
+        } else if (kind == 2) {
+            for (int i = 0; i < 854; ++i) ui_src[y][i] = (uint16_t)(seed + i);
+        } else {
+            for (int j = 0; j < 480; ++j)
+                for (int i = 0; i < 854; ++i) ui_src[j][i] ^= (uint16_t)(seed >> 4);
+        }
+        int before_pans = pans;
+        assert(present_ui());
+        check_ui_page(clockwise);
+        assert(kind != 0 || pans == before_pans);
+    }
+
+    assert(enhance_sets == sets + 1);
+    game_display_leave();
+    assert(var.xres == before.xres && var.yres == before.yres);
+    assert(enhance_sets == sets + 2 && enhance.sharpness == 0 && enhance.brightness == 40 &&
+           enhance.contrast == 41 && enhance.saturation == 42 && enhance.hue == 43);
+}
+
+/* Anything that cannot be trusted takes the stock path and touches nothing. */
+static void check_ui_refused(void *driver, unsigned angle, int len, int panel_rotated)
+{
+    struct fb_var_screeninfo before = var;
+    rotated = panel_rotated;
+    set_rotation(angle, len);
+    game_display_init(driver, 0);
+    int sets = enhance_sets, flips = pans, views_before = views;
+    assert(!present_ui());
+    assert(!present_ui());
+    assert(enhance_sets == sets && pans == flips && views == views_before);
+    assert(var.xres == before.xres && var.yres == before.yres && !locks);
+}
+
+static void check_ui_failure_restores(void *driver)
+{
+    struct fb_var_screeninfo before = var;
+    rotated = 1;
+    set_rotation(270, 4);
+    game_display_init(driver, 0);
+    memset(ui_src, 0, sizeof ui_src);
+    enhance = (hcfb_enhance_t){50, 50, 50, 50, 0, 1};
+    assert(present_ui());
+    ui_src[3][3] = 1;
+    reject_pan = 1;
+    assert(!present_ui());
+    reject_pan = 0;
+    assert(var.xres == before.xres && var.yres == before.yres && enhance.sharpness == 0);
+    assert(!present_ui());
 }
 
 int main(void)
@@ -281,6 +407,16 @@ int main(void)
     assert(!present(159, 144, SCALE_SIZE_ASPECT, 0));
     assert(!locks && !origin.left && !origin.top);
     assert(var.xres == 640 && var.yres == 480 && !var.yoffset);
+
+    check_ui_session(driver, 270, 1);
+    check_ui_session(driver, 90, 0);
+    check_ui_failure_restores(driver);
+    check_ui_refused(driver, 270, -1, 1);   /* property missing */
+    check_ui_refused(driver, 270, 3, 1);    /* short property */
+    check_ui_refused(driver, 270, 8, 1);    /* longer than a cell */
+    check_ui_refused(driver, 180, 4, 1);    /* a panel that is not a quarter turn */
+    check_ui_refused(driver, 0, 4, 1);
+    check_ui_refused(driver, 270, 4, 0);    /* landscape panel */
     dlclose(driver);
     puts("Game display checks passed");
     return 0;

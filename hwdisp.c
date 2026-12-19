@@ -285,8 +285,9 @@ static void hwdisp_set_driver_fit(int fit, int force_log) {
 }
 
 /* Edge-sharpen level 0-10 (p4 of fbdev_set_enhance; colours left neutral at 50).
- * Whole-panel DIS post-process — the closest the HW gets to "nearest" (edge
- * peaking, not true point sampling). Applied on change only (it's an ioctl). */
+ * Whole-panel DIS post-process, the closest the HW gets to "nearest" (edge
+ * peaking, not true point sampling). The layer treats 5 as neutral and softens
+ * below it */
 void hwdisp_set_sharpen(int level) {
     if (level < 0) level = 0;
     if (level > 10) level = 10;
@@ -705,6 +706,10 @@ static uint16_t *prescale_int(const void *src, int w, int h, int pitch_bytes,
     }
     *out_w = dw; *out_h = h*n;
     return d;
+}
+
+int hwdisp_present_ui(const void *src, int w, int h, int pitch_bytes, int pw, int ph) {
+    return g_active && game_display_present_ui(src, w, h, pitch_bytes, pw, ph);
 }
 
 int hwdisp_present_direct(const void *src, int w, int h, int pitch_bytes) {

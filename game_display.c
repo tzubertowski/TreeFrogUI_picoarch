@@ -8,6 +8,7 @@
 #include <linux/fb.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -23,7 +24,7 @@ static void (*draw)(const void *, int, int, int, int, int);
 static void (*lock_video)(void), (*unlock_video)(void);
 static void (*driver_aspect)(int);
 
-static int fb = -1, active, unavailable, portrait, direct_scanout;
+static int fb = -1, active, unavailable, portrait, direct_scanout, ui_native;
 static struct fb_var_screeninfo saved, scanout;
 static unsigned char *pages;
 static size_t map_size, stride;
@@ -32,6 +33,17 @@ static struct dis_area output;
 static const char *failed_step;
 static int last_w, last_h, last_mode;
 static double last_aspect;
+
+/* Launcher frames on a portrait panel: rotated into a native-size fb0, so the
+ * controller never resamples them. img is the rotated frame, prev the last
+ * frame seen; r0..r1 are the source rows the previous flip changed. */
+struct ui_frame {
+    uint16_t *img, *prev;
+    int w, h, cw, full, r0, r1;
+};
+static struct ui_frame uf;
+static hcfb_enhance_t enh_saved;
+static int enh_have;
 
 void game_display_init(void *driver, int direct)
 {
@@ -111,7 +123,7 @@ static int open_game(int pw, int ph)
 {
     if (lcd_output(pw, ph, &output) < 0) return -1;
     portrait = output.w == ph && output.h == pw;
-    if ((direct_scanout && portrait) || !surface_init || !surface_deinit || !draw || !lock_video ||
+    if ((direct_scanout && portrait && !ui_native) || (ui_native && !portrait) || !surface_init || !surface_deinit || !draw || !lock_video ||
         !unlock_video || !driver_aspect) return -1;
     fb = open("/dev/fb0", O_RDWR);
     if (fb < 0 || ioctl(fb, FBIOGET_VSCREENINFO, &saved) < 0) return -1;
@@ -131,7 +143,7 @@ static void unmap_pages(void)
 
 static int set_surface(int w, int h)
 {
-    if (!direct_scanout) {
+    if (!direct_scanout && !ui_native) {
         /* Keep the same canvas across zoom/resolution changes. Grow only if
          * necessary, so a 606x748 / 343x193 game doesn't restart its painter. */
         if (surface_w >= w && surface_h >= h) return 0;
@@ -221,8 +233,8 @@ void game_display_leave(void)
 {
     unmap_pages();
     if (active) {
-        if (direct_scanout) {
-            /* Drop the game's native resolution before the stock painter
+        if (direct_scanout || ui_native) {
+            /* Drop the native resolution before the stock painter
              * takes over again (also covers a partly configured raw mode). */
             struct fb_var_screeninfo restore = saved;
             restore.activate = FB_ACTIVATE_NOW;
@@ -237,9 +249,24 @@ void game_display_leave(void)
         restore_ui_view(fb, &saved, &output);
         unlock_video();
     }
+    if (enh_have && fb >= 0) ioctl(fb, HCFBIOSET_ENHANCE, &enh_saved);
+    enh_have = 0;
     if (fb >= 0) close(fb);
     fb = -1;
-    active = surface_w = surface_h = last_w = last_h = 0;
+    free(uf.img);
+    free(uf.prev);
+    memset(&uf, 0, sizeof uf);
+    active = ui_native = surface_w = surface_h = last_w = last_h = 0;
+}
+
+static int display_failed(int w, int h, int pw, int ph)
+{
+    dbg_log("Game display fallback: %s, src=%dx%d panel=%dx%d errno=%d\n",
+            failed_step, w, h, pw, ph, errno);
+    game_display_leave();
+    unavailable = 1;
+    fprintf(stderr, "Game viewport unavailable; using stock hardware fit/fill\n");
+    return 0;
 }
 
 int game_display_present(const void *src, int w, int h, int pitch,
@@ -285,10 +312,122 @@ int game_display_present(const void *src, int w, int h, int pitch,
     }
     return 1;
 fail:
-    dbg_log("Game display fallback: %s, src=%dx%d panel=%dx%d errno=%d\n",
-            failed_step, w, h, pw, ph, errno);
-    game_display_leave();
-    unavailable = 1;
-    fprintf(stderr, "Game viewport unavailable; using stock hardware fit/fill\n");
-    return 0;
+    return display_failed(w, h, pw, ph);
+}
+
+/* The panel's clockwise rotation from the device tree: 270 on the SF3000. The
+ * frame is turned back by the rest of the circle. Returns 1 for a clockwise
+ * quarter turn, 0 for a counter-clockwise one, -1 for anything else. */
+static int ui_rotation(void)
+{
+    unsigned char b[5];
+    FILE *f = fopen("/proc/device-tree/hcrtos/rotate/rotate", "rb");
+    if (!f) return -1;
+    size_t n = fread(b, 1, sizeof b, f);
+    fclose(f);
+    if (n != 4) return -1;
+    unsigned angle = (unsigned)b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3];
+    return angle == 270 ? 1 : angle == 90 ? 0 : -1;
+}
+
+/* The launcher is shown with neutral picture enhancement; the previous setting
+ * comes back when the session ends. */
+static void ui_enhance_neutral(void)
+{
+    hcfb_enhance_t e;
+    if (ioctl(fb, HCFBIOGET_ENHANCE, &e) < 0) return;
+    enh_saved = e;
+    e = (hcfb_enhance_t){50, 50, 50, 50, 5, e.cscmode};
+    enh_have = ioctl(fb, HCFBIOSET_ENHANCE, &e) == 0;
+}
+
+static void ui_rotate(struct ui_frame *u, const void *src, int pitch, int r0, int r1)
+{
+    int x0 = u->cw ? u->h - 1 - r1 : r0, x1 = u->cw ? u->h - 1 - r0 : r1;
+    for (int ty = 0; ty < u->w; ty += 16) {
+        int ye = ty + 16 < u->w ? ty + 16 : u->w;
+        for (int x = x0; x <= x1; ++x) {
+            int sr = u->cw ? u->h - 1 - x : x;
+            const uint16_t *row = (const uint16_t *)((const char *)src + (size_t)sr * pitch);
+            for (int y = ty; y < ye; ++y)
+                u->img[(size_t)y * u->h + x] = row[u->cw ? y : u->w - 1 - y];
+        }
+    }
+}
+
+/* Brings img up to date with src. Returns 0 when nothing needs to be shown,
+ * else 1 with the destination columns b0..b1 that the page to flip to lacks:
+ * what changed now plus what the previous flip changed, because that page was
+ * not written then. The first two flips cover everything. */
+static int ui_update(struct ui_frame *u, const void *src, int pitch, int *b0, int *b1)
+{
+    int r0 = -1, r1 = -1;
+    for (int y = 0; y < u->h; ++y) {
+        const void *row = (const char *)src + (size_t)y * pitch;
+        uint16_t *old = u->prev + (size_t)y * u->w;
+        if (memcmp(row, old, 2 * (size_t)u->w)) {
+            memcpy(old, row, 2 * (size_t)u->w);
+            if (r0 < 0) r0 = y;
+            r1 = y;
+        }
+    }
+    if (r0 < 0 && !u->full) return 0;
+    if (r0 >= 0) ui_rotate(u, src, pitch, r0, r1);
+
+    int s0 = r0, s1 = r1;
+    if (u->full) {
+        s0 = 0;
+        s1 = u->h - 1;
+    } else if (u->r0 >= 0) {
+        if (s0 < 0 || u->r0 < s0) s0 = u->r0;
+        if (u->r1 > s1) s1 = u->r1;
+    }
+    u->r0 = r0;
+    u->r1 = r1;
+    if (u->full) u->full--;
+    *b0 = u->cw ? u->h - 1 - s1 : s0;
+    *b1 = u->cw ? u->h - 1 - s0 : s1;
+    return 1;
+}
+
+int game_display_present_ui(const void *src, int w, int h, int pitch, int pw, int ph)
+{
+    if (unavailable || !src || w != pw || h != ph || pitch < 2 * w) return 0;
+    if (!active) {
+        failed_step = "open framebuffer or identify LCD";
+        ui_native = 1;
+        uf.cw = ui_rotation();
+        if (uf.cw < 0 || open_game(pw, ph) < 0) goto fail;
+        ui_enhance_neutral();
+    }
+    if (!surface_w) {
+        failed_step = "configure native surface";
+        if (set_surface(output.w, output.h) < 0) goto fail;
+        failed_step = "set hardware scale and origin";
+        if (set_view(pw, ph, w, h, SCALE_SIZE_FULL, 0) < 0) goto fail;
+        uf.img = calloc((size_t)w * h, 2);
+        uf.prev = calloc((size_t)w * h, 2);
+        if (!uf.img || !uf.prev) goto fail;
+        uf.w = w;
+        uf.h = h;
+        uf.full = 2;
+        uf.r0 = -1;
+    }
+    if (w != uf.w || h != uf.h) goto fail;
+
+    int b0, b1;
+    if (!ui_update(&uf, src, pitch, &b0, &b1)) return 1;
+
+    unsigned next = scanout.yoffset ? 0 : (unsigned)surface_h;
+    unsigned char *dst = pages + next * stride;
+    size_t from = 2 * (size_t)b0, len = 2 * (size_t)(b1 - b0 + 1);
+    for (int y = 0; y < w; ++y)
+        memcpy(dst + y * stride + from, (unsigned char *)uf.img + (size_t)y * 2 * h + from, len);
+    scanout.yoffset = next;
+    scanout.activate = FB_ACTIVATE_VBL;
+    failed_step = "flip native launcher frame";
+    if (ioctl(fb, FBIOPAN_DISPLAY, &scanout) < 0) goto fail;
+    return 1;
+fail:
+    return display_failed(w, h, pw, ph);
 }
