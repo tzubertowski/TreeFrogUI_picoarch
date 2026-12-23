@@ -1,6 +1,7 @@
 /* Game-only RGB565 presentation. The display controller scales fb0 and
  * positions it on the panel. The stock painter handles rotation and page flips. */
 #include "game_display.h"
+#include "ge_rotate.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -12,6 +13,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <hcuapi/dis.h>
 #include <hcuapi/fb.h>
@@ -42,6 +44,18 @@ struct ui_frame {
     int w, h, cw, full, r0, r1;
 };
 static struct ui_frame uf;
+/* GE path: a staging copy of the frame behind the two fb0 pages. */
+static struct ge_buf ge_src;
+static uint32_t fb_phys;
+static size_t stage_off;
+static unsigned char *stage;   /* cached mapping: the CPU writes it quickly */
+static size_t stage_len;
+static int ge_on;
+/* Opt-in: rotate core frames with ge blit instead of the stock painter. */
+static int game_ge_wanted, game_ge;
+/* Whole-number prescale of core frames: the display scaler always filters, so
+ * give it as little stretching to do as possible. */
+static int game_n = 1;
 static hcfb_enhance_t enh_saved;
 static int enh_have;
 
@@ -55,6 +69,7 @@ void game_display_init(void *driver, int direct)
     driver_aspect = dlsym(driver, "fbdev_video_aspect_ratio");
     unavailable = 0;
     direct_scanout = direct;
+    game_ge_wanted = access("/mnt/sdcard/ge_games", F_OK) == 0;
 }
 
 /* Largest centered game rectangle. Oversized Integer uses aspect-fit when
@@ -139,11 +154,15 @@ static void unmap_pages(void)
 {
     if (pages) munmap(pages, map_size);
     pages = NULL;
+    if (stage) munmap(stage, stage_len);
+    stage = NULL;
 }
+
+static int ui_rotation(void);
 
 static int set_surface(int w, int h)
 {
-    if (!direct_scanout && !ui_native) {
+    if (!direct_scanout && !ui_native && !game_ge) {
         /* Keep the same canvas across zoom/resolution changes. Grow only if
          * necessary, so a 606x748 / 343x193 game doesn't restart its painter. */
         if (surface_w >= w && surface_h >= h) return 0;
@@ -189,12 +208,30 @@ static int set_surface(int w, int h)
         (uint64_t)fix.line_length * h * 2 > fix.smem_len) return -1;
     stride = fix.line_length;
     map_size = stride * h * 2;
+    fb_phys = fix.smem_start;
+    stage_off = 0;
+    if (ui_native || game_ge) {
+        size_t off = (map_size + 4095) & ~(size_t)4095, len = (size_t)w * h * 2;
+        if (off + len <= fix.smem_len) {
+            stage_off = off;
+            map_size = off + len;
+        }
+    }
     /* The driver maps cached memory and flushes before DMA. Request an
      * uncached game mapping so the scanout sees the copy immediately. */
     if (ioctl(fb, HCFBIOSET_MMAP_CACHE, HCFB_MMAP_NO_CACHE) < 0) return -1;
     void *p = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fb, 0);
     if (p == MAP_FAILED) return -1;
     pages = p;
+    if (stage_off) {
+        /* The cache mode applies per mmap call, so only this part is cached. */
+        stage_len = map_size - stage_off;
+        if (ioctl(fb, HCFBIOSET_MMAP_CACHE, HCFB_MMAP_CACHE) < 0) return -1;
+        void *s = mmap(NULL, stage_len, PROT_READ | PROT_WRITE, MAP_SHARED, fb, (off_t)stage_off);
+        ioctl(fb, HCFBIOSET_MMAP_CACHE, HCFB_MMAP_NO_CACHE);
+        if (s == MAP_FAILED) return -1;
+        stage = s;
+    }
     surface_w = w;
     surface_h = h;
     return 0;
@@ -231,9 +268,11 @@ static int set_view(int pw, int ph, int w, int h, int mode, double aspect)
 
 void game_display_leave(void)
 {
+    ge_rotate_close();
+    ge_on = 0;
     unmap_pages();
     if (active) {
-        if (direct_scanout || ui_native) {
+        if (direct_scanout || ui_native || game_ge) {
             /* Drop the native resolution before the stock painter
              * takes over again (also covers a partly configured raw mode). */
             struct fb_var_screeninfo restore = saved;
@@ -256,7 +295,7 @@ void game_display_leave(void)
     free(uf.img);
     free(uf.prev);
     memset(&uf, 0, sizeof uf);
-    active = ui_native = surface_w = surface_h = last_w = last_h = 0;
+    active = ui_native = game_ge = surface_w = surface_h = last_w = last_h = 0;
 }
 
 static int display_failed(int w, int h, int pw, int ph)
@@ -269,6 +308,60 @@ static int display_failed(int w, int h, int pw, int ph)
     return 0;
 }
 
+static struct ge_buf ge_page(unsigned yoffset);
+
+/* Rotates a w x h core frame into the h x w back page. The display controller
+ * does the scaling. 0 = shown, -1 = GE unusable. */
+static long us_now(void)
+{
+    struct timeval t;
+    gettimeofday(&t, NULL);
+    return t.tv_sec * 1000000L + t.tv_usec;
+}
+
+static int ge_game_frame(const void *src, int w, int h, int pitch)
+{
+    if (!stage_off) return -1;
+    static uint16_t line[4096];
+    int n = game_n, sw = w * n, sh = h * n;
+    struct ge_buf in = { (uint16_t *)stage,
+                         fb_phys + (uint32_t)stage_off, 2 * sw };
+    unsigned next = scanout.yoffset ? 0 : (unsigned)surface_h;
+    struct ge_buf out = ge_page(next);
+    if (!ge_on) {
+        if (ge_rotate_open(&in, &out, sw, sh, ui_rotation())) return -1;
+        ge_on = 1;
+        dbg_log("Game rotation: GE\n");
+    }
+    long t0 = us_now();
+    for (int y = 0; y < h; ++y) {
+        const uint16_t *row = (const uint16_t *)((const char *)src + (size_t)y * pitch);
+        if (n > 1) {
+            /* Widen once in cached memory, then copy that line n times. */
+            for (int x = 0, o = 0; x < w; ++x)
+                for (int k = 0; k < n; ++k) line[o++] = row[x];
+            row = line;
+        }
+        for (int k = 0; k < n; ++k)
+            memcpy((char *)in.virt + (size_t)(y * n + k) * in.pitch, row, (size_t)in.pitch);
+    }
+    long t1 = us_now();
+    if (ge_rotate_blit(&in, &out, sw, sh)) return -1;
+    long t2 = us_now();
+    scanout.yoffset = next;
+    scanout.activate = FB_ACTIVATE_VBL;
+    if (ioctl(fb, FBIOPAN_DISPLAY, &scanout) < 0) return -1;
+    static long copy, ge, pan, frames;
+    copy += t1 - t0;
+    ge += t2 - t1;
+    pan += us_now() - t2;
+    if (++frames == 120) {
+        dbg_log("GE us/frame: copy=%ld blit=%ld pan=%ld\n", copy / 120, ge / 120, pan / 120);
+        copy = ge = pan = frames = 0;
+    }
+    return 0;
+}
+
 int game_display_present(const void *src, int w, int h, int pitch,
                          enum scale_size mode, double aspect, int pw, int ph)
 {
@@ -277,18 +370,31 @@ int game_display_present(const void *src, int w, int h, int pitch,
     if (!active) {
         failed_step = "open framebuffer or identify LCD";
         if (open_game(pw, ph) < 0) goto fail;
+        game_ge = game_ge_wanted && portrait && !direct_scanout && ui_rotation() >= 0;
     }
     if (w != last_w || h != last_h || (int)mode != last_mode || aspect != last_aspect) {
         failed_step = "configure game surface";
-        if (set_surface(w, h) < 0) goto fail;
+        game_n = 1;
+        if (game_ge && w <= pw && h <= ph && pw <= 4096)
+            game_n = pw / w < ph / h ? pw / w : ph / h;
+        if (game_ge ? set_surface(h * game_n, w * game_n) < 0 : set_surface(w, h) < 0) {
+            if (game_ge) goto stock;
+            goto fail;
+        }
         failed_step = "set hardware scale and origin";
-        if (set_view(pw, ph, w, h, mode, aspect) < 0) goto fail;
+        int n = game_ge ? game_n : 1;
+        if (set_view(pw, ph, w * n, h * n, mode, aspect) < 0) {
+            if (game_ge) goto stock;
+            goto fail;
+        }
         last_w = w;
         last_h = h;
         last_mode = mode;
         last_aspect = aspect;
     }
-    if (!direct_scanout) {
+    if (game_ge) {
+        if (ge_game_frame(src, w, h, pitch)) goto stock;
+    } else if (!direct_scanout) {
         /* fbdev_draw_frame copies each native row before it signals the
          * painter. The core may reuse its buffer as soon as this returns. */
         lock_video();
@@ -311,6 +417,12 @@ int game_display_present(const void *src, int w, int h, int pitch,
         }
     }
     return 1;
+stock:
+    /* GE not usable for this core: restore, then use the stock painter. */
+    dbg_log("Game rotation: stock painter\n");
+    game_display_leave();
+    game_ge_wanted = 0;
+    return game_display_present(src, w, h, pitch, mode, aspect, pw, ph);
 fail:
     return display_failed(w, h, pw, ph);
 }
@@ -390,6 +502,35 @@ static int ui_update(struct ui_frame *u, const void *src, int pitch, int *b0, in
     return 1;
 }
 
+static struct ge_buf ge_page(unsigned yoffset)
+{
+    return (struct ge_buf){ (uint16_t *)(pages + yoffset * stride),
+                            fb_phys + (uint32_t)(yoffset * stride), (int)stride };
+}
+
+/* 1 = shown or unchanged, 0 = GE failed, -1 = flip failed. */
+static int ge_present(const void *src, int pitch)
+{
+    int changed = uf.full != 0;
+    for (int y = 0; y < uf.h; ++y) {
+        const void *row = (const char *)src + (size_t)y * pitch;
+        uint16_t *old = uf.prev + (size_t)y * uf.w;
+        if (memcmp(row, old, 2 * (size_t)uf.w)) {
+            memcpy(old, row, 2 * (size_t)uf.w);
+            changed = 1;
+        }
+    }
+    if (!changed) return 1;
+    memcpy(ge_src.virt, uf.prev, 2 * (size_t)uf.w * uf.h);
+    unsigned next = scanout.yoffset ? 0 : (unsigned)surface_h;
+    struct ge_buf dst = ge_page(next);
+    if (ge_rotate_blit(&ge_src, &dst, uf.w, uf.h)) return 0;
+    uf.full = 0;
+    scanout.yoffset = next;
+    scanout.activate = FB_ACTIVATE_VBL;
+    return ioctl(fb, FBIOPAN_DISPLAY, &scanout) < 0 ? -1 : 1;
+}
+
 int game_display_present_ui(const void *src, int w, int h, int pitch, int pw, int ph)
 {
     if (unavailable || !src || w != pw || h != ph || pitch < 2 * w) return 0;
@@ -412,8 +553,29 @@ int game_display_present_ui(const void *src, int w, int h, int pitch, int pw, in
         uf.h = h;
         uf.full = 2;
         uf.r0 = -1;
+        if (stage_off) {
+            ge_src = (struct ge_buf){ (uint16_t *)stage,
+                                      fb_phys + (uint32_t)stage_off, 2 * w };
+            struct ge_buf back = ge_page((unsigned)surface_h);
+            ge_on = !ge_rotate_open(&ge_src, &back, w, h, uf.cw);
+        }
+        dbg_log("Launcher rotation: %s\n", ge_on ? "GE" : "CPU");
     }
     if (w != uf.w || h != uf.h) goto fail;
+
+    if (ge_on) {
+        failed_step = "flip GE launcher frame";
+        int rc = ge_present(src, pitch);
+        if (rc > 0) return 1;
+        if (rc < 0) goto fail;
+        /* Hand over to the CPU path with a complete rotated image. */
+        dbg_log("GE: blit failed, using CPU rotation\n");
+        ge_rotate_close();
+        ge_on = 0;
+        ui_rotate(&uf, src, pitch, 0, h - 1);
+        uf.full = 2;
+        uf.r0 = -1;
+    }
 
     int b0, b1;
     if (!ui_update(&uf, src, pitch, &b0, &b1)) return 1;
