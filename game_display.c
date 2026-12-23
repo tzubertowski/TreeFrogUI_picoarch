@@ -14,6 +14,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/time.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <hcuapi/dis.h>
 #include <hcuapi/fb.h>
@@ -266,8 +267,11 @@ static int set_view(int pw, int ph, int w, int h, int mode, double aspect)
     return 0;
 }
 
+static void ge_wait(void);
+
 void game_display_leave(void)
 {
+    ge_wait();
     ge_rotate_close();
     ge_on = 0;
     unmap_pages();
@@ -319,10 +323,56 @@ static long us_now(void)
     return t.tv_sec * 1000000L + t.tv_usec;
 }
 
+/* The GE blit and page flip run here, so the core does not wait for them.
+ * While job_busy is set, the worker owns the staging buffer and scanout. */
+static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t job_cond = PTHREAD_COND_INITIALIZER;
+static int job_thread, job_busy, job_failed;
+static struct { struct ge_buf src, dst; int w, h; unsigned yoffset; } job;
+static long blit_us;
+
+static void *ge_worker(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&job_lock);
+    for (;;) {
+        while (!job_busy) pthread_cond_wait(&job_cond, &job_lock);
+        pthread_mutex_unlock(&job_lock);
+        long t = us_now();
+        int failed = ge_rotate_blit(&job.src, &job.dst, job.w, job.h);
+        blit_us = us_now() - t;
+        if (!failed) {
+            scanout.yoffset = job.yoffset;
+            scanout.activate = FB_ACTIVATE_VBL;
+            failed = ioctl(fb, FBIOPAN_DISPLAY, &scanout) < 0;
+        }
+        pthread_mutex_lock(&job_lock);
+        job_failed |= failed;
+        job_busy = 0;
+        pthread_cond_broadcast(&job_cond);
+    }
+    return NULL;
+}
+
+/* Call before touching the staging buffer, the mappings or the GE. */
+static void ge_wait(void)
+{
+    pthread_mutex_lock(&job_lock);
+    while (job_busy) pthread_cond_wait(&job_cond, &job_lock);
+    pthread_mutex_unlock(&job_lock);
+}
+
 static int ge_game_frame(const void *src, int w, int h, int pitch)
 {
     if (!stage_off) return -1;
     static uint16_t line[4096];
+    long before = us_now();
+    ge_wait();
+    long waited = us_now() - before;
+    if (job_failed) {
+        job_failed = 0;
+        return -1;
+    }
     int n = game_n, sw = w * n, sh = h * n;
     struct ge_buf in = { (uint16_t *)stage,
                          fb_phys + (uint32_t)stage_off, 2 * sw };
@@ -346,19 +396,30 @@ static int ge_game_frame(const void *src, int w, int h, int pitch)
             memcpy((char *)in.virt + (size_t)(y * n + k) * in.pitch, row, (size_t)in.pitch);
     }
     long t1 = us_now();
-    if (ge_rotate_blit(&in, &out, sw, sh)) return -1;
-    long t2 = us_now();
-    scanout.yoffset = next;
-    scanout.activate = FB_ACTIVATE_VBL;
-    if (ioctl(fb, FBIOPAN_DISPLAY, &scanout) < 0) return -1;
-    static long copy, ge, pan, frames;
-    copy += t1 - t0;
-    ge += t2 - t1;
-    pan += us_now() - t2;
-    if (++frames == 120) {
-        dbg_log("GE us/frame: copy=%ld blit=%ld pan=%ld\n", copy / 120, ge / 120, pan / 120);
-        copy = ge = pan = frames = 0;
+    if (!job_thread) {
+        pthread_t id;
+        if (pthread_create(&id, NULL, ge_worker, NULL)) return -1;
+        pthread_detach(id);
+        job_thread = 1;
     }
+    static long copy, wait, blit, frames;
+    copy += t1 - t0;
+    wait += waited;
+    blit += blit_us;
+    if (++frames == 120) {
+        dbg_log("GE us/frame: copy=%ld wait=%ld blit(background)=%ld\n",
+                copy / 120, wait / 120, blit / 120);
+        copy = wait = blit = frames = 0;
+    }
+    pthread_mutex_lock(&job_lock);
+    job.src = in;
+    job.dst = out;
+    job.w = sw;
+    job.h = sh;
+    job.yoffset = next;
+    job_busy = 1;
+    pthread_cond_broadcast(&job_cond);
+    pthread_mutex_unlock(&job_lock);
     return 0;
 }
 
@@ -374,6 +435,7 @@ int game_display_present(const void *src, int w, int h, int pitch,
     }
     if (w != last_w || h != last_h || (int)mode != last_mode || aspect != last_aspect) {
         failed_step = "configure game surface";
+        ge_wait();
         game_n = 1;
         if (game_ge && w <= pw && h <= ph && pw <= 4096)
             game_n = pw / w < ph / h ? pw / w : ph / h;
@@ -533,6 +595,7 @@ static int ge_present(const void *src, int pitch)
 
 int game_display_present_ui(const void *src, int w, int h, int pitch, int pw, int ph)
 {
+    ge_wait();
     if (unavailable || !src || w != pw || h != ph || pitch < 2 * w) return 0;
     if (!active) {
         failed_step = "open framebuffer or identify LCD";
