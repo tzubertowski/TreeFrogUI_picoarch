@@ -52,8 +52,12 @@ static size_t stage_off;
 static unsigned char *stage;   /* cached mapping: the CPU writes it quickly */
 static size_t stage_len;
 static int ge_on;
-/* Opt-in: rotate core frames with ge blit instead of the stock painter. */
-static int game_ge_wanted, game_ge;
+/* The user's settings, see game_display_set_ge(). Without prescale the GE gets
+ * the core's own pixels and the display does all the scaling. */
+static int ge_wanted, ge_prescaling = 1;
+/* The GE failed this session: stay on the stock painter. */
+static int ge_failed;
+static int game_ge;
 /* Whole-number prescale of core frames: the display scaler always filters, so
  * give it as little stretching to do as possible. */
 static int game_n = 1;
@@ -70,7 +74,18 @@ void game_display_init(void *driver, int direct)
     driver_aspect = dlsym(driver, "fbdev_video_aspect_ratio");
     unavailable = 0;
     direct_scanout = direct;
-    game_ge_wanted = access("/mnt/sdcard/ge_games", F_OK) == 0;
+}
+
+void game_display_set_ge(int enabled, int prescale)
+{
+    enabled = !!enabled;
+    prescale = !!prescale;
+    if (enabled == ge_wanted && prescale == ge_prescaling) return;
+    /* Start over: the next frame builds the surface for the new choice. */
+    if (active) game_display_leave();
+    ge_wanted = enabled;
+    ge_prescaling = prescale;
+    ge_failed = 0;          /* changing a setting asks for another try */
 }
 
 /* Largest centered game rectangle. Oversized Integer uses aspect-fit when
@@ -431,13 +446,13 @@ int game_display_present(const void *src, int w, int h, int pitch,
     if (!active) {
         failed_step = "open framebuffer or identify LCD";
         if (open_game(pw, ph) < 0) goto fail;
-        game_ge = game_ge_wanted && portrait && !direct_scanout && ui_rotation() >= 0;
+        game_ge = ge_wanted && !ge_failed && portrait && !direct_scanout && ui_rotation() >= 0;
     }
     if (w != last_w || h != last_h || (int)mode != last_mode || aspect != last_aspect) {
         failed_step = "configure game surface";
         ge_wait();
         game_n = 1;
-        if (game_ge && w <= pw && h <= ph && pw <= 4096)
+        if (game_ge && ge_prescaling && w <= pw && h <= ph && pw <= 4096)
             game_n = pw / w < ph / h ? pw / w : ph / h;
         if (game_ge ? set_surface(h * game_n, w * game_n) < 0 : set_surface(w, h) < 0) {
             if (game_ge) goto stock;
@@ -483,7 +498,7 @@ stock:
     /* GE not usable for this core: restore, then use the stock painter. */
     dbg_log("Game rotation: stock painter\n");
     game_display_leave();
-    game_ge_wanted = 0;
+    ge_failed = 1;
     return game_display_present(src, w, h, pitch, mode, aspect, pw, ph);
 fail:
     return display_failed(w, h, pw, ph);

@@ -40,6 +40,7 @@ typedef enum
 	MA_MAIN_EXIT,
 	MA_OPT_CORE_OPTS,
 	MA_OPT_SAVECFG,
+	MA_OPT_GE_PRESCALE,
 	MA_OPT_SAVECFG_GAME,
 	MA_OPT_RMCFG_GAME,
 	MA_CTRL_PLAYER1,
@@ -821,6 +822,35 @@ static int menu_loop_video_options(int id, int keys)
 	return 0;
 }
 
+#ifdef PLATFORM_SF3000
+static const char h_ge_games[] =
+	"Rotate the game picture on the GPU (needs libtfge).\n"
+	"Only for portrait panels. Save config to keep it.";
+static const char h_ge_prescale[] =
+	"On: enlarge by a whole number first, sharper.\n"
+	"Off: less CPU work, softer picture.";
+
+static menu_entry e_menu_ge_options[] =
+{
+	mee_onoff_h      ("GPU rotation", 0,                  ge_games, 1, h_ge_games),
+	mee_onoff_h      ("Prescale",     MA_OPT_GE_PRESCALE, ge_prescale, 1, h_ge_prescale),
+	mee_end,
+};
+
+static void menu_loop_ge_prep(void)
+{
+	me_enable(e_menu_ge_options, MA_OPT_GE_PRESCALE, ge_games);
+}
+
+static int menu_loop_ge_options(int id, int keys)
+{
+	static int sel = 0;
+	menu_loop_ge_prep();
+	me_loop_d(e_menu_ge_options, &sel, menu_loop_ge_prep, NULL);
+	return 0;
+}
+#endif
+
 static int key_config_loop_wrap(int id, int keys)
 {
 	const struct core_override *override = get_overrides();
@@ -875,6 +905,9 @@ static menu_entry e_menu_options[] =
 	mee_handler_id("Emulator options",   MA_OPT_CORE_OPTS,    menu_loop_core_options),
 	mee_handler_id("Player controls",    MA_CTRL_PLAYER1,     key_config_loop_wrap),
 	mee_handler_id("Emulator controls",  MA_CTRL_EMU,         key_config_loop_wrap),
+#ifdef PLATFORM_SF3000
+	mee_handler   ("GPU rotation",       menu_loop_ge_options),
+#endif
 	mee_handler   ("Save config",        menu_loop_config_options),
 	mee_end,
 };
@@ -942,7 +975,14 @@ static void menu_localize(void)
 	e_menu_options[1].name = tr_or("pico.options.emulator", "Emulator options");
 	e_menu_options[2].name = tr_or("pico.options.player_controls", "Player controls");
 	e_menu_options[3].name = tr_or("pico.options.emulator_controls", "Emulator controls");
+#ifdef PLATFORM_SF3000
+	e_menu_options[4].name = tr_or("pico.options.gpu_rotation", "GPU rotation");
+	e_menu_options[5].name = tr_or("pico.options.save_config", "Save config");
+	e_menu_ge_options[0].name = tr_or("pico.ge.rotation", "GPU rotation");
+	e_menu_ge_options[1].name = tr_or("pico.ge.prescale", "Prescale");
+#else
 	e_menu_options[4].name = tr_or("pico.options.save_config", "Save config");
+#endif
 	e_menu_video_options[0].name = tr_or("pico.video.show_fps", "Show FPS");
 	e_menu_video_options[1].name = tr_or("pico.video.show_cpu", "Show CPU %");
 	e_menu_video_options[2].name = tr_or("pico.video.fast_forward", "Fast forward (SELECT+R1)");

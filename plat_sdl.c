@@ -2828,6 +2828,7 @@ static void sf3000_fb_blit(const void *src, int width, int height, int pitch, in
                 prev_mode = aspect_ratio_mode;
                 prev_native = aspect_ratio;
             }
+            game_display_set_ge(ge_games, ge_prescale);
             if (!game_display_present(src, width, height, pitch, scale_size, target, PANEL_W, PANEL_H))
                 hwdisp_present_game_stock(src, width, height, pitch, scale_size != SCALE_SIZE_FULL);
             return;

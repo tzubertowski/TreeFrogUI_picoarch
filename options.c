@@ -18,6 +18,8 @@ unsigned audio_buffer_size;
 enum scale_size scale_size;
 enum scale_filter scale_filter;
 int sf3000_sharpness;   /* HW edge-sharpen 0-10 (fbdev_set_enhance p4) */
+int ge_games;           /* rotate game frames on the GPU (portrait panels) */
+int ge_prescale;        /* with ge_games: whole-number upscale first */
 int aspect_ratio_mode;  /* 0=Auto (core-reported), 1=4:3, 2=16:9 */
 enum scale_effect scale_effect;
 /* CRT/LCD/scanline effects are intentionally not exposed or used. */

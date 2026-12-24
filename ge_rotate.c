@@ -13,9 +13,9 @@
 
 extern void dbg_log(const char *fmt, ...);
 
-#define FMT_RGB565  0x214612u
+#define FMT_RGB565  0x200801u
 #define SMF_ALL     0x00010000u
-#define ROTATE90    0x00001000u
+#define ROTATE90    0x00002000u
 #define ROTATE270   0x00004000u
 #define STATE_SIZE  0xe0
 
