@@ -511,6 +511,8 @@ void set_defaults(void)
 	scale_filter = SCALE_FILTER_NEAREST;
 	scale_effect = default_scale_effect;
 	optimize_text = 1;
+	ge_games = 0;
+	ge_prescale = 1;
 	// max_upscale = 8;
 	
 	scale_update_scaler();
