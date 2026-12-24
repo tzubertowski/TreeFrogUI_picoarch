@@ -40,6 +40,7 @@ void hwdisp_present(const void *src, int w, int h, int pitch_bytes);
  * Bypasses video_driver_disp_frame (hangs on R36SX, aborts on SF3000 panel-size).
  * Returns 1 if presented, 0 if fb0 unavailable. */
 int hwdisp_present_direct(const void *src, int w, int h, int pitch_bytes);
+int hwdisp_present_ui(const void *src, int w, int h, int pitch_bytes, int pw, int ph);
 
 /* R36SX panel scale mode for disp_frame present: 0=integer, 1=aspect, 2=full. */
 void hwdisp_set_panel_scale(int mode);
