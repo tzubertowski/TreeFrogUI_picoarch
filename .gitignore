@@ -1,6 +1,9 @@
 *.o
 *.so
+
 picoarch
+picoarch_hi
+
 /pkg
 /profile
 /system
