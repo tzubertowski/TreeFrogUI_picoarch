@@ -2679,6 +2679,14 @@ static void sf3000_fb_blit(const void *src, int width, int height, int pitch, in
         if (sf3000_use_hwdisp && hwdisp_present_direct(src, width, height, pitch))
             return;
     }
+    extern int g_is_frogui;
+    if (g_is_frogui && !hw_game && !sf3000_is_r36sx() && !sf3000_is_gb350() &&
+        src != screen->pixels && width == PANEL_W && height == PANEL_H) {
+        if (!sf3000_use_hwdisp && hwdisp_init() == 0)
+            sf3000_use_hwdisp = 1;
+        if (sf3000_use_hwdisp && hwdisp_present_ui(src, width, height, pitch, PANEL_W, PANEL_H))
+            return;
+    }
     /* Lazy-init HW: R36SX always (disp_frame hangs → fb-write for everything);
      * SF3000 only on bilinear frames (nearest games take the SW path). */
     /* SF3500: always present via the real driver's disp_frame (decrypted driver
@@ -2820,6 +2828,7 @@ static void sf3000_fb_blit(const void *src, int width, int height, int pitch, in
                 prev_mode = aspect_ratio_mode;
                 prev_native = aspect_ratio;
             }
+            game_display_set_ge(ge_games, ge_prescale);
             if (!game_display_present(src, width, height, pitch, scale_size, target, PANEL_W, PANEL_H))
                 hwdisp_present_game_stock(src, width, height, pitch, scale_size != SCALE_SIZE_FULL);
             return;

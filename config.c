@@ -33,6 +33,8 @@ static const struct {
 	// CE_NUM(max_upscale),
 	CE_NUM(scale_filter),
 	CE_NUM(sf3000_sharpness),
+	CE_NUM(ge_games),
+	CE_NUM(ge_prescale),
 	CE_NUM(aspect_ratio_mode),
 	CE_NUM(optimize_text),
 };
