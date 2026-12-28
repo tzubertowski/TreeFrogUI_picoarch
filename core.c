@@ -62,103 +62,143 @@ void save_relative_path(char *buf, size_t len, const char *basename) {
 	snprintf(buf, len, "%s%s", save_dir, basename);
 }
 
-void sram_write(void) {
-	char filename[MAX_PATH];
-	FILE *sram_file = NULL;
-	void *sram;
+static bool game_loaded, protect_sram, protect_auto;
+static void *sram_cache;
+static size_t cached_size;
+static unsigned sram_frames;
 
-	size_t sram_size = current_core.retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
-	if (!sram_size) {
-		return;
-	}
-
-	content_based_name(content, filename, MAX_PATH, save_dir, NULL, ".sav");
-
-	sram_file = fopen(filename, "w");
-	if (!sram_file) {
-		PA_ERROR("Error opening SRAM file: %s\n", strerror(errno));
-		return;
-	}
-
-	sram = current_core.retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
-
-	if (!sram || sram_size != fwrite(sram, 1, sram_size, sram_file)) {
-		PA_ERROR("Error writing SRAM data to file\n");
-	}
-
-	fflush(sram_file);
-	fsync(fileno(sram_file));
-	fclose(sram_file);
-	sync();   /* flush FAT metadata too: device is often powered off right after */
+static int save_error(const char *path, const char *reason)
+{
+	fprintf(stderr, "PicoArch save %s: %s\n", path, reason);
+	PA_ERROR("Save %s: %s\n", path, reason);
+	return -1;
 }
 
-/* Periodic in-game battery-save flush. picoarch only wrote SRAM on pause-menu
- * open / clean exit, so with the game-switcher flow (power off straight from a
- * game) an in-game save made since the last menu open was lost. Called every
- * frame; rate-limited to ~10s by a frame counter (no RTC on this device), and
- * only writes when the SRAM buffer actually changed, so idle games cost one
- * memcmp and never touch the card. */
-void sram_autosave(void) {
-	static void *cache = NULL;
-	static size_t cache_size = 0;
-	static unsigned fc = 0;
+/* Same directory, same filesystem. Never open the last good copy for writing.
+ * The temporary basename stays short even with a long ROM name on FAT. */
+static int replace_save(const char *path, const void *data, size_t size)
+{
+	char tmp[MAX_PATH];
+	const char *slash = strrchr(path, '/');
+	if (!slash || snprintf(tmp, sizeof tmp, "%.*s/.pa-XXXXXX",
+	                       (int)(slash - path), path) >= (int)sizeof tmp)
+		return save_error(path, "invalid save path");
 
-	if ((++fc % 600) != 0) return;   /* ~every 10s at 60fps */
-
-	size_t sram_size = current_core.retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
-	if (!sram_size) return;
-	void *sram = current_core.retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
-	if (!sram) return;
-
-	if (cache_size != sram_size) {   /* first sight / size change: baseline only */
-		free(cache);
-		cache = malloc(sram_size);
-		cache_size = sram_size;
-		if (cache) memcpy(cache, sram, sram_size);
-		return;
+	int fd = mkstemp(tmp);
+	if (fd < 0) return save_error(path, strerror(errno));
+	ssize_t written;
+	do {
+		written = write(fd, data, size);
+	} while (written < 0 && errno == EINTR);
+	int err = written < 0 ? errno : (size_t)written != size ? EIO : 0;
+	if (!err && fsync(fd)) err = errno;
+	if (close(fd) && !err) err = errno;
+	if (!err && rename(tmp, path)) err = errno;
+	if (err) {
+		unlink(tmp);
+		return save_error(path, strerror(err));
 	}
-	if (!cache || memcmp(cache, sram, sram_size) == 0) return;  /* unchanged */
 
-	memcpy(cache, sram, sram_size);
-	sram_write();
-	DBG("DBG sram_autosave: SRAM changed → flushed\n");
+	/* The rename is committed. A directory sync failure cannot roll it back. */
+	tmp[slash - path] = 0;
+	fd = open(tmp, O_RDONLY | O_DIRECTORY);
+	if (fd < 0 || fsync(fd)) {
+		if (fd >= 0) close(fd);
+		sync();
+	} else close(fd);
+	return 0;
 }
 
-void sram_read(void) {
-	char filename[MAX_PATH];
-	FILE *sram_file = NULL;
-	void *sram;
+/* 1 = absent, 0 = complete, -1 = invalid or unreadable. Never feed partial
+ * data into a core. SRAM and serialized states have independent lifetimes. */
+static int read_save(const char *path, void *data, size_t size)
+{
+	if (!*path) return save_error(path, "invalid save path");
+	FILE *fp = fopen(path, "rb");
+	if (!fp) return errno == ENOENT ? 1 : save_error(path, strerror(errno));
+	bool ok = fread(data, 1, size, fp) == size && fgetc(fp) == EOF && !ferror(fp);
+	if (fclose(fp) || !ok) return save_error(path, "wrong size or read error");
+	return 0;
+}
 
-	size_t sram_size = current_core.retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
-	if (!sram_size) {
-		return;
+static void cache_sram(const void *data, size_t size)
+{
+	if (size != cached_size) {
+		free(sram_cache);
+		sram_cache = malloc(size);
+		cached_size = sram_cache ? size : 0;
 	}
+	if (sram_cache) memcpy(sram_cache, data, size);
+}
 
-	content_based_name(content, filename, MAX_PATH, save_dir, NULL, ".sav");
+static size_t sram_size(void)
+{
+	if (!game_loaded || !current_core.retro_get_memory_size || !current_core.retro_get_memory_data)
+		return 0;
+	return current_core.retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
+}
 
-	sram_file = fopen(filename, "r");
-	if (!sram_file) {
-		return;
+int sram_write(void)
+{
+	if (!game_loaded) return 0;
+	if (protect_sram) return -1;
+	size_t size = sram_size();
+	if (!size) return 0;
+	char path[MAX_PATH];
+	content_based_name(content, path, sizeof path, save_dir, NULL, ".sav");
+	void *data = current_core.retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+	if (!data) return save_error(path, "SRAM unavailable");
+	if (replace_save(path, data, size)) return -1;
+	cache_sram(data, size);
+	return 0;
+}
+
+void sram_autosave(void)
+{
+	if (++sram_frames % 600 || protect_sram || !game_loaded) return;
+	size_t size = sram_size();
+	if (!size) return;
+	void *data = current_core.retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+	if (data && (size != cached_size || memcmp(sram_cache, data, size))) {
+		if (sram_write()) plat_video_set_msg("Battery save failed", 2, 3000);
 	}
+}
 
-	sram = current_core.retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+void sram_read(void)
+{
+	size_t size = sram_size();
+	if (!size) return;
+	char path[MAX_PATH];
+	content_based_name(content, path, sizeof path, save_dir, NULL, ".sav");
+	void *data = current_core.retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+	void *tmp = malloc(size);
+	int result = data && tmp ? read_save(path, tmp, size) : save_error(path, "SRAM unavailable");
+	if (!result) memcpy(data, tmp, size);
+	free(tmp);
+	protect_sram = result < 0;
+	if (protect_sram)
+		plat_video_set_msg("Cannot read .sav - file protected", 2, 4000);
+	else
+		cache_sram(data, size);
+}
 
-	if (!sram || !fread(sram, 1, sram_size, sram_file)) {
-		PA_ERROR("Error reading SRAM data\n");
-	}
-
-	fclose(sram_file);
+static size_t state_size(void)
+{
+	if (!game_loaded || !current_core.retro_serialize_size ||
+	    !current_core.retro_serialize || !current_core.retro_unserialize)
+		return 0;
+	return current_core.retro_serialize_size();
 }
 
 bool state_allowed(void) {
-	return current_core.retro_serialize_size() > 0;
+	return state_size() > 0;
 }
 
 void state_file_name(char *name, size_t size, int slot) {
 	char extension[8] = {0};
 
 	snprintf(extension, sizeof(extension), ".st%d", slot);
-	content_based_name(content, name, MAX_PATH, config_dir, NULL, extension);
+	content_based_name(content, name, size, config_dir, NULL, extension);
 }
 
 /* Per-game "last screen" snapshot (<base>.scr.bmp) for the recents/switcher art,
@@ -170,109 +210,70 @@ void save_game_screenshot(void) {
 	plat_dump_screen(name);   /* writes name + ".bmp" */
 }
 
-int pa_state_read(void) {
-	char filename[MAX_PATH];
-	FILE *state_file = NULL;
-	void *state = NULL;
-	int ret = -1;
-
-	size_t state_size = current_core.retro_serialize_size();
-	if (!state_size) {
-		return 0;
-	}
-
-	state = calloc(1, state_size);
-	if (!state) {
-		PA_ERROR("Couldn't allocate memory for state\n");
-		goto error;
-	}
-
-	state_file_name(filename, MAX_PATH, state_slot);
-
-	state_file = fopen(filename, "r");
-	if (!state_file) {
-		PA_ERROR("Error opening state file: %s\n", strerror(errno));
-		goto error;
-	}
-
-	if (state_size != fread(state, 1, state_size, state_file)) {
-		PA_ERROR("Error reading state data from file\n");
-		goto error;
-	}
-
-	if (!current_core.retro_unserialize(state, state_size)) {
-		PA_ERROR("Error restoring save state\n", strerror(errno));
-		goto error;
-	}
-
-	ret = 0;
-error:
-	if (state)
-		free(state);
-	if (state_file)
-		fclose(state_file);
-	return ret;
+static int read_slot(int slot)
+{
+	if (!game_loaded) return -1;
+	char path[MAX_PATH];
+	state_file_name(path, sizeof path, slot);
+	size_t size = state_size();
+	if (!size) return -1;
+	void *state = malloc(size);
+	if (!state) return save_error(path, "cannot allocate state");
+	int result = read_save(path, state, size);
+	if (!result && !current_core.retro_unserialize(state, size))
+		result = save_error(path, "core rejected state");
+	free(state);
+	return result;
 }
 
-int pa_state_write(void) {
-	char filename[MAX_PATH];
-	FILE *state_file = NULL;
-	void *state = NULL;
-	int ret = -1;
-
-	size_t state_size = current_core.retro_serialize_size();
-	if (!state_size) {
-		return false;
-	}
-
-	state = calloc(1, state_size);
-	if (!state) {
-		PA_ERROR("Couldn't allocate memory for state\n");
-		goto error;
-	}
-
-	state_file_name(filename, MAX_PATH, state_slot);
-
-	state_file = fopen(filename, "w");
-	if (!state_file) {
-		PA_ERROR("Error opening state file: %s\n", strerror(errno));
-		goto error;
-	}
-
-	if (!current_core.retro_serialize(state, state_size)) {
-		PA_ERROR("Error creating save state\n", strerror(errno));
-		goto error;
-	}
-
-	if (state_size != fwrite(state, 1, state_size, state_file)) {
-		PA_ERROR("Error writing state data to file\n");
-		goto error;
-	}
-
-	plat_dump_screen(filename);
-
-	if (state_file) {
-		fflush(state_file);
-		fsync(fileno(state_file));
-	}
-	ret = 0;
-error:
-	if (state)
-		free(state);
-	if (state_file)
-		fclose(state_file);
-
-	return ret;
+int pa_state_read(void)
+{
+	return read_slot(state_slot) == 0 ? 0 : -1;
 }
 
-int state_resume(void) {
-	int ret = 0;
-	if (resume_slot != -1) {
-		state_slot = resume_slot;
-		ret = pa_state_read();
-		resume_slot = -1;
+static int write_slot(int slot)
+{
+	if (!game_loaded) return -1;
+	char path[MAX_PATH];
+	state_file_name(path, sizeof path, slot);
+	size_t size = state_size();
+	if (!size || !*path) return -1;
+	void *state = calloc(1, size);
+	if (!state) return save_error(path, "cannot allocate state");
+	int result = current_core.retro_serialize(state, size)
+		? replace_save(path, state, size) : save_error(path, "serialization failed");
+	free(state);
+	if (!result)
+		plat_dump_screen(path);
+	return result;
+}
+
+int pa_state_write(void)
+{
+	return write_slot(state_slot);
+}
+
+int state_autosave(void)
+{
+	if (!state_allowed()) return 0;
+	if (protect_auto) return -1;
+	return write_slot(AUTO_STATE_SLOT);
+}
+
+int state_resume(void)
+{
+	int slot = resume_slot;
+	resume_slot = -1;
+	if (slot == -1 || !state_allowed()) return 0;
+	int result = read_slot(slot);
+	if (result < 0 && slot == AUTO_STATE_SLOT) {
+		/* A different core may own this ROM's slot. Don't replace its state
+		 * with a fresh boot on the next pause or exit. */
+		protect_auto = true;
+		plat_video_set_msg("Resume failed - .st9 protected", 2, 4000);
 	}
-	return ret;
+	if (!result) DBG("Restored state slot %d\n", slot);
+	return result < 0 ? -1 : 0;
 }
 
 unsigned disc_get_count(void) {
@@ -904,6 +905,7 @@ int core_load_content(struct content *content) {
 		#endif
 		goto finish;
 	}
+	game_loaded = true;
 	DBG("DBG M5c: retro_load_game returned\n");
 	#ifdef PLATFORM_SF3000
 	fprintf(stderr, "TFDBG core_load_content done\n");
@@ -989,7 +991,11 @@ void core_unload_content(void) {
 	cheats_free(cheats);
 	cheats = NULL;
 
-	current_core.retro_unload_game();
+	if (game_loaded) current_core.retro_unload_game();
+	game_loaded = protect_sram = protect_auto = false;
+	free(sram_cache);
+	sram_cache = NULL;
+	cached_size = sram_frames = 0;
 	content_free(content);
 	content = NULL;
 }

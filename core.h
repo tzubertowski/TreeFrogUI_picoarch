@@ -49,7 +49,7 @@ void config_file_name(char *buf, size_t len, int is_game);
 void save_relative_path(char *buf, size_t len, const char *basename);
 
 void sram_read(void);
-void sram_write(void);
+int sram_write(void);
 void sram_autosave(void);
 
 bool state_allowed(void);
@@ -57,7 +57,9 @@ void state_file_name(char *name, size_t size, int slot);
 void save_game_screenshot(void);
 int pa_state_read(void);
 int pa_state_write(void);
+#define AUTO_STATE_SLOT 9
 int state_resume(void);
+int state_autosave(void);
 
 unsigned disc_get_count(void);
 unsigned disc_get_index(void);

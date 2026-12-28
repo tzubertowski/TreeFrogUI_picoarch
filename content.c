@@ -322,6 +322,11 @@ void content_based_name(const struct content *content,
 	char filename[MAX_PATH];
 	char *path = strdup(content->path);
 	char *dot;
+	if (!path || strlen(path) >= sizeof(filename)) {
+		if (len) buf[0] = 0;
+		free(path);
+		return;
+	}
 	
 	if (content->hasm3u) {
 		dot = strrchr(path, '/');
@@ -346,7 +351,8 @@ void content_based_name(const struct content *content,
 	if (dot)
 		*dot = 0;
 
-	snprintf(buf, len, "%s%s%s%s", basedir, subdir, filename, new_extension);
+	int n = snprintf(buf, len, "%s%s%s%s", basedir, subdir, filename, new_extension);
+	if (len && (n < 0 || (size_t)n >= len)) buf[0] = 0;
 
 	free(path);
 }

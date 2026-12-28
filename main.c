@@ -142,9 +142,15 @@ static void j2me_process_snapshot(void)
  *    upgrade compat (same behavior as before the split).
  *  - g_autosave_autoload: save-state behavior — auto-load the last auto-save
  *    on ANY game launch (quick-resume boot OR manual pick from FrogUI), and
- *    keep auto-saving on pause/quit. New key, defaults off. */
+ *    keep auto-saving on pause/quit. Match FrogUI when the key is absent. */
 static int g_quick_resume = 0;
 static int g_autosave_autoload = 0;
+static volatile sig_atomic_t terminating;
+static void request_termination(int sig)
+{
+	(void)sig;
+	terminating = 1;
+}
 static int g_brightness = -1;   /* parsed from settings; -1 = absent */
 /* Apply the FrogUI brightness setting to /dev/backlight. The display driver
  * resets the backlight to default when it re-inits on each game launch, and
@@ -174,7 +180,7 @@ static void load_frogui_settings(void) {
 	DBG("DBG load_frogui_settings: filter override=%d → scale_filter=%d\n",
 	        config_override, scale_filter);
 	g_quick_resume     = frogui_setting_is("auto_resume", "on");
-	g_autosave_autoload = frogui_setting_is("autosave_autoload", "on");
+	g_autosave_autoload = frogui_setting_on("autosave_autoload", 1);
 	g_stock_battery    = !frogui_setting_is("stock_battery", "off");
 	g_brightness       = frogui_setting_int("brightness", -1);   /* applied on game path only */
 	DBG("DBG load_frogui_settings: quick_resume=%d autosave_autoload=%d stock_battery=%d\n",
@@ -703,19 +709,11 @@ void handle_emu_action(emu_action action)
 		        sf3000_use_hwdisp, scale_filter);
 #endif
 		toggle_fast_forward(1); /* Force FF off */
-		sram_write();
-		DBG("DBG EACTION_MENU: sram_write done\n");
+		if (sram_write())
+			plat_video_set_msg("Battery save failed", 2, 3000);
 #ifdef PLATFORM_SF3000
-		/* Auto-save snapshot on menu open — only safe point to save
-		 * mid-game (game is paused while menu is up). */
-		if (g_autosave_autoload && !g_is_frogui) {
-			int prev = state_slot;
-			state_slot = 9;  /* reserved auto-save/auto-load slot (10th) */
-			pa_state_write();
-			state_slot = prev;
-			sync();
-			DBG("DBG autosave_autoload: state saved to slot 99 (menu open)\n");
-		}
+		if (g_autosave_autoload && !g_is_frogui && state_autosave())
+			plat_video_set_msg("Autosave failed - check .st9", 2, 3000);
 #endif
 	}
 #ifdef MMENU
@@ -774,10 +772,10 @@ void handle_emu_action(emu_action action)
 		plat_video_set_msg(NULL, 0, 0);
 		break;
 	case EACTION_SAVE_STATE:
-		pa_state_write();
+		if (pa_state_write()) plat_video_set_msg("Save failed", 2, 3000);
 		break;
 	case EACTION_LOAD_STATE:
-		pa_state_read();
+		if (pa_state_read()) plat_video_set_msg("Load failed", 2, 3000);
 		break;
 	case EACTION_TOGGLE_FF:
 		toggle_fast_forward(0);
@@ -1091,14 +1089,14 @@ int main(int argc, char **argv) {
 	}
 	memory_profile("menu_ready");
 
-	if (argc > 1 && argv[1]) {
-		strncpy(core_path, argv[1], sizeof(core_path) - 1);
+	if (argc > 1 && argv[1] && strlen(argv[1]) < sizeof core_path) {
+		strcpy(core_path, argv[1]);
 	} else {
 		quit(-1);
 	}
 
-	if (argc > 2 && argv[2]) {
-		strncpy(content_path, argv[2], sizeof(content_path) - 1);
+	if (argc > 2 && argv[2] && strlen(argv[2]) < sizeof content_path) {
+		strcpy(content_path, argv[2]);
 	} else {
 		quit(-1);
 	}
@@ -1111,6 +1109,8 @@ int main(int argc, char **argv) {
 	}
 	
 	get_tag_name(content_path, tag_name);
+	if (!strcmp(tag_name, "..") || strlen(tag_name) + sizeof("/mnt/sdcard/picoarch//") > MAX_PATH)
+		quit(-1);
 	core_extract_name(core_path, core_name, sizeof(core_name));
 
 	memory_profile("core_open_begin");
@@ -1142,13 +1142,9 @@ int main(int argc, char **argv) {
 		if (g_quick_resume) {
 			write_last_game(core_path, content_path);
 		}
-		/* Always try slot 99 auto state on ANY game launch (quick-resume
-		 * boot redirect OR manual FrogUI pick) when autosave_autoload is on.
-		 * state_resume silently falls through if slot 99 file doesn't exist. */
-		if (g_autosave_autoload) {
-			resume_slot = 9;  /* reserved auto-save/auto-load slot (10th) */
-			DBG("DBG main: autosave_autoload → resume_slot=99\n");
-		}
+		signal(SIGTERM, request_termination);
+		if (g_autosave_autoload)
+			resume_slot = AUTO_STATE_SLOT;
 	}
 	DBG("DBG main: post-FrogUI-override scale_filter=%d quick_resume=%d autosave_autoload=%d\n",
 	        scale_filter, g_quick_resume, g_autosave_autoload);
@@ -1235,6 +1231,7 @@ int main(int argc, char **argv) {
 			static unsigned fb1_fc = 0;
 			if ((++fb1_fc % 3600) == 0) fb1_clear();
 		}
+		if (terminating) should_quit = true;
 #endif
 	} while (!should_quit);
 
@@ -1252,19 +1249,20 @@ int main(int argc, char **argv) {
 /* moved to top of file */
 
 int quit(int code) {
-	menu_finish();
 #ifdef PLATFORM_SF3000
-	/* Final autosave before unloading core. */
-	if (g_autosave_autoload && !g_is_frogui && current_core.retro_unload_game) {
-		int prev = state_slot;
-		state_slot = 9;  /* reserved auto-save/auto-load slot (10th) */
-		pa_state_write();
-		state_slot = prev;
-		sync();
-		DBG("DBG quit: autosave_autoload final save to slot 99\n");
+	/* Serialize while the game and its video buffers are still alive. */
+	if (!code && g_autosave_autoload && !g_is_frogui && state_autosave())
+		fprintf(stderr, "PicoArch: autosave failed or protected\n");
+#endif
+	menu_finish();
+	core_unload();
+#ifdef PLATFORM_SF3000
+	if (terminating) {
+		/* Leave any pending launch and quick-resume marker to the supervisor. */
+		plat_finish();
+		exit(code);
 	}
 #endif
-	core_unload();
 	/* Preserve and reveal cubevol's stock indicator across the exec back to FrogUI. */
 	if (g_stock_battery) fb1_set_visible(1);
 	else fb1_clear();

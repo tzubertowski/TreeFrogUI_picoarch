@@ -16,6 +16,7 @@
 /* Returns 1 when the key exists and its value equals `val` exactly,
  * 0 when the key is absent or differs. */
 int frogui_setting_is(const char *key, const char *val);
+int frogui_setting_on(const char *key, int default_on);
 
 /* Returns the integer value of `key` (atoi semantics), or `def` when the
  * key is absent or the file is missing. */
