@@ -851,7 +851,7 @@ const char *config_label(int id, int *offs) {
 
 static menu_entry e_menu_ge_options[] =
 {
-	mee_onoff_h      ("GPU rotation", 0,                  ge_games, 1, NULL),
+	mee_onoff_h      ("GE rotation", 0,                  ge_games, 1, NULL),
 	mee_onoff_h      ("Prescale",     MA_OPT_GE_PRESCALE, ge_prescale, 1, NULL),
 	mee_end,
 };
@@ -898,7 +898,7 @@ static menu_entry e_menu_options[] =
 	mee_handler_id("Player controls",    MA_CTRL_PLAYER1,     key_config_loop_wrap),
 	mee_handler_id("Emulator controls",  MA_CTRL_EMU,         key_config_loop_wrap),
 	#ifdef PLATFORM_SF3000
-		mee_handler   ("GPU rotation",       menu_loop_ge_options),
+		mee_handler   ("GE rotation",       menu_loop_ge_options),
 	#endif
 	mee_handler   ("Save config",        menu_loop_config_options),
 	mee_end,
@@ -968,9 +968,9 @@ static void menu_localize(void)
 	e_menu_options[2].name = tr_or("pico.options.player_controls", "Player controls");
 	e_menu_options[3].name = tr_or("pico.options.emulator_controls", "Emulator controls");
 	#ifdef PLATFORM_SF3000
-		e_menu_options[4].name = tr_or("pico.options.gpu_rotation", "GPU rotation");
+		e_menu_options[4].name = tr_or("pico.options.ge_rotation", "GE rotation");
 		e_menu_options[5].name = tr_or("pico.options.save_config", "Save config");
-		e_menu_ge_options[0].name = tr_or("pico.ge.rotation", "GPU rotation");
+		e_menu_ge_options[0].name = tr_or("pico.ge.rotation", "GE rotation");
 		e_menu_ge_options[1].name = tr_or("pico.ge.prescale", "Prescale");
 	#else
 		e_menu_options[4].name = tr_or("pico.options.save_config", "Save config");
