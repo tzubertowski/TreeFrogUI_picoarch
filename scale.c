@@ -610,56 +610,25 @@ static void scale_select_scaler(unsigned w, unsigned h, size_t pitch) {
 		unsigned sy = SCREEN_HEIGHT / h;
 		scale  = sx<sy ? sx : sy;
 		use_nearest = false;
-		double near_ratio;
-	
-		if (scale<=1) {
-			use_nearest = true;
-			if (sy>sx) {
-				dst_h = h * sy;
-			
-				// if the aspect ratio of an unmodified
-				// w to dst_h is within 20% of the target
-				// aspect_ratio don't force
-				near_ratio = (double)w / dst_h / aspect_ratio;
-				if (near_ratio>=0.79 && near_ratio<=1.21) {
-					dst_w = w;
-				}
-				else {
-					dst_w = dst_h * aspect_ratio;
-				}
-
-				if (dst_w>SCREEN_WIDTH) {
-					dst_w = SCREEN_WIDTH;
-					dst_h = dst_w / aspect_ratio;
-					if (dst_h>SCREEN_HEIGHT) dst_h = SCREEN_HEIGHT;
-				}
-			}
-			else { // have yet to encounter this...
-				dst_w = w * sx;
-			
-				// see above
-				near_ratio = (double)dst_w / h / aspect_ratio;
-				if (near_ratio>=0.79 && near_ratio<=1.21) {
-					dst_h = h;
-				}
-				else {
-					dst_h = dst_w / aspect_ratio;
-				}
-			
-				if (dst_h>SCREEN_HEIGHT) {
-					dst_h = SCREEN_HEIGHT;
-					dst_w = dst_h * aspect_ratio;
-					if (dst_w>SCREEN_WIDTH) dst_w = SCREEN_WIDTH;
-				}
-			}
-		}
-		else {
+		if (scale) {
 			dst_w = w * scale;
 			dst_h = h * scale;
+		} else {
+			/* Match the hardware viewport when 1x cannot fit. */
+			use_nearest = true;
+			if ((double)w / h >= (double)SCREEN_WIDTH / SCREEN_HEIGHT) {
+				dst_w = SCREEN_WIDTH;
+				dst_h = (unsigned)((double)SCREEN_WIDTH * h / w + 0.5);
+			} else {
+				dst_h = SCREEN_HEIGHT;
+				dst_w = (unsigned)((double)SCREEN_HEIGHT * w / h + 0.5);
+			}
+			if (!dst_w) dst_w = 1;
+			if (!dst_h) dst_h = 1;
 		}
 	}
 	
-	unsigned dst_x = (SCREEN_WIDTH - dst_w) * SCREEN_BPP / 2;
+	unsigned dst_x = ((SCREEN_WIDTH - dst_w) / 2) * SCREEN_BPP;
 	unsigned dst_y = (SCREEN_HEIGHT - dst_h) / 2;
 	
 	dst_offs = dst_y * SCREEN_PITCH + dst_x;
@@ -686,9 +655,7 @@ static void scale_select_scaler(unsigned w, unsigned h, size_t pitch) {
 	else if (scale==6 && scale_effect==SCALE_EFFECT_DMG) {
 		scaler = scale6x_dmg;
 	}
-	else {
-		goto nearest;
-	}
+	else scaler = scaleNN;
 	return;
 	
 nearest:
