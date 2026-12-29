@@ -350,7 +350,8 @@ static int handle_joy_event(struct in_sdl_state *state, SDL_Event *event,
 #define JOY_EVENTS (SDL_JOYAXISMOTIONMASK | SDL_JOYBALLMOTIONMASK | SDL_JOYHATMOTIONMASK \
 		    | SDL_JOYBUTTONDOWNMASK | SDL_JOYBUTTONUPMASK)
 
-static int collect_events(struct in_sdl_state *state, int *one_kc, int *one_down)
+static int collect_events(struct in_sdl_state *state, int *one_kc, int *one_down,
+	keybits_t *pressed)
 {
 	SDL_Event events[4];
 	Uint32 mask = state->joy ? JOY_EVENTS : (SDL_ALLEVENTS & ~JOY_EVENTS);
@@ -363,7 +364,10 @@ static int collect_events(struct in_sdl_state *state, int *one_kc, int *one_down
 
 	SDL_PumpEvents();
 
-	num_events = SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, mask);
+	/* SDL 1.2's NULL peek only reports presence, never queue depth. Drain
+	 * at most one ring per game poll even if new events keep arriving.
+	 * Menu reads one event and joysticks requeue other devices' events. */
+	num_events = (one_kc || state->joy) ? maxcount : 128;
 
 	for (num_peeped_events = 0; num_peeped_events < num_events; num_peeped_events += count) {
 		count = SDL_PeepEvents(events, maxcount, SDL_GETEVENT, mask);
@@ -375,6 +379,11 @@ static int collect_events(struct in_sdl_state *state, int *one_kc, int *one_down
 				ret = handle_joy_event(state,
 					event, one_kc, one_down, &is_emukey);
 			} else {
+				/* Keep a tap visible for one poll even if its release is
+				 * already queued. Only keystate persists to the next poll. */
+				if (pressed && event->type == SDL_KEYDOWN &&
+				    !get_keystate(state->keystate, event->key.keysym.sym))
+					update_keystate(pressed, event->key.keysym.sym, 1);
 				ret = handle_event(state,
 					event, one_kc, one_down, &is_emukey);
 			}
@@ -400,6 +409,8 @@ static int collect_events(struct in_sdl_state *state, int *one_kc, int *one_down
 				goto out;
 			}
 		}
+		if (count < maxcount)
+			break;
 	}
 
 out:
@@ -409,13 +420,13 @@ out:
 static int in_sdl_update(void *drv_data, const int *binds, int *result)
 {
 	struct in_sdl_state *state = drv_data;
-	keybits_t mask;
+	keybits_t mask, pressed[SDLK_LAST / KEYBITS_WORD_BITS + 1] = { 0 };
 	int i, sym, bit, b;
 
-	collect_events(state, NULL, NULL);
+	collect_events(state, NULL, NULL, pressed);
 
 	for (i = 0; i < SDLK_LAST / KEYBITS_WORD_BITS + 1; i++) {
-		mask = state->keystate[i];
+		mask = state->keystate[i] | pressed[i];
 		if (mask == 0)
 			continue;
 		for (bit = 0; mask != 0; bit++, mask >>= 1) {
@@ -436,7 +447,7 @@ static int in_sdl_update_keycode(void *drv_data, int *is_down)
 	struct in_sdl_state *state = drv_data;
 	int ret_kc = -1, ret_down = 0;
 
-	collect_events(state, &ret_kc, &ret_down);
+	collect_events(state, &ret_kc, &ret_down, NULL);
 
 	if (is_down != NULL)
 		*is_down = ret_down;

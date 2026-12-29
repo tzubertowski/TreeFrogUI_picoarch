@@ -202,7 +202,10 @@ static void *sf3000_input_thread_fn(void *unused) {
             SDL_Event ev; memset(&ev, 0, sizeof(ev));
             ev.type = (cur & mask) ? SDL_KEYDOWN : SDL_KEYUP;
             ev.key.keysym.sym = k;
-            SDL_PushEvent(&ev);
+            /* A full SDL queue must not acknowledge an undelivered edge.
+             * Retry this bit on the next sample if it still differs. */
+            if (SDL_PushEvent(&ev) < 0)
+                cur ^= mask;
         }
         prev = cur;
     }
