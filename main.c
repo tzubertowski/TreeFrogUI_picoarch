@@ -211,59 +211,56 @@ static void clear_last_game(void) {
 }
 #endif
 
-void dbg_log(const char *fmt, ...) {
-	/* Diagnostics are opt-in: pre-create log.txt on the card. */
-	static int enabled = -1;
-	static FILE *lf = NULL;
-	static unsigned log_lines;
-	if (enabled == -1) {
-		if (access("/mnt/sdcard/log.txt", F_OK) == 0) {
-			mkdir("/mnt/sdcard/logs", 0777);
-			lf = fopen("/mnt/sdcard/logs/picoarch.log", "a");
-		}
-		enabled = (lf != NULL) ? 1 : 0;
+/* Keep the budget across game launches by accounting for the existing file. */
+static void append_diagnostic(const char *path, const char *line)
+{
+	enum { LOG_LIMIT = 128 * 1024 };
+	FILE *fp = fopen(path, "a");
+	if (!fp)
+		return;
+	if (fseek(fp, 0, SEEK_END) == 0) {
+		long size = ftell(fp);
+		size_t len = strlen(line);
+		if (size >= 0 && size < LOG_LIMIT && len <= (size_t)(LOG_LIMIT - size))
+			if (fwrite(line, 1, len, fp) != len)
+				fprintf(stderr, "PicoArch: diagnostic write failed\n");
 	}
-	if (!enabled || !lf) return;
-	va_list ap;
-	va_start(ap, fmt);
-	vfprintf(lf, fmt, ap);
-	va_end(ap);
-	fflush(lf);
-	/* Keep diagnostics durable without forcing an SD sync for every frame. */
-	if ((++log_lines & 31u) == 0) fsync(fileno(lf));
+	if (fclose(fp))
+		fprintf(stderr, "PicoArch: diagnostic close failed\n");
 }
 
-void core_log_cb(enum retro_log_level level, const char *fmt, ...) {
-    static int enabled = -1;
-    static FILE *lf = NULL;
-    static unsigned log_lines;
+static int diagnostic_enabled(void)
+{
+	static int enabled = -1;
+	if (enabled < 0)
+		enabled = access("/mnt/sdcard/log.txt", F_OK) == 0;
+	return enabled;
+}
 
-    if (enabled == -1) {
-		if (access("/mnt/sdcard/log.txt", F_OK) == 0)
-			lf = fopen("/mnt/sdcard/logs/cores.log", "a");
-		enabled = (lf != NULL) ? 1 : 0;
-    }
+void dbg_log(const char *fmt, ...)
+{
+	if (!diagnostic_enabled()) return;
+	char line[1024];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	append_diagnostic("/mnt/sdcard/cubegm/logs/picoarch.log", line);
+}
 
-    if (!enabled || !lf) return;
-
-    char buffer[500];
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf(buffer, sizeof(buffer), fmt, args);
-    va_end(args);
-
-    const char *level_str = "";
-    switch (level) {
-        case RETRO_LOG_DEBUG: level_str = "DEBUG"; break;
-        case RETRO_LOG_INFO: level_str = "INFO"; break;
-        case RETRO_LOG_WARN: level_str = "WARN"; break;
-        case RETRO_LOG_ERROR: level_str = "ERROR"; break;
-        default: break;
-    }
-    
-    fprintf(lf, "[CORE][%s] %s", level_str, buffer);
-	fflush(lf);
-    if ((++log_lines & 31u) == 0) fsync(fileno(lf));
+void core_log_cb(enum retro_log_level level, const char *fmt, ...)
+{
+	int enabled = diagnostic_enabled();
+	if (!enabled && level < RETRO_LOG_ERROR) return;
+	char line[512];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	if (level >= RETRO_LOG_ERROR)
+		fprintf(stderr, "[CORE ERROR] %s", line);
+	if (enabled)
+		append_diagnostic("/mnt/sdcard/cubegm/logs/cores.log", line);
 }
 
 static void sig_hex(char *b, int *n, unsigned long v) {
@@ -1067,10 +1064,10 @@ int main(int argc, char **argv) {
 	g_is_frogui = argc > 1 && argv[1] && strcmp(argv[1], FROGUI_CORE) == 0;
 	const char *profile_env = getenv("PICOARCH_MEMORY_PROFILE");
 	int j2me_profile = argc > 1 && argv[1] && strstr(argv[1], "j2me_libretro.so");
-	memory_profile_enabled = j2me_profile || (profile_env && *profile_env);
+	memory_profile_enabled = (j2me_profile && diagnostic_enabled()) || (profile_env && *profile_env);
 	memory_profile_path = (profile_env && *profile_env) ? profile_env :
-		"/mnt/sdcard/cubegm/logs/picoarch_j2me_memory.log";
-	if (j2me_profile) {
+		"/tmp/picoarch_j2me_memory.log";
+	if (j2me_profile && memory_profile_enabled) {
 		mkdir("/mnt/sdcard/cubegm/logs", 0777);
 		unlink(memory_profile_path);
 		#ifdef PLATFORM_SF3000
