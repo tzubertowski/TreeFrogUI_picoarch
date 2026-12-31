@@ -16,3 +16,9 @@ qemu-mipsel-static -cpu 74Kf -L "$sys" "$bin"
     -ffunction-sections -fdata-sections hwdisp.c game_display.c tests/stock_display_test.c \
     -Wl,-E,--gc-sections,--wrap=dlopen -ldl -o "$bin"
 qemu-mipsel-static -cpu 74Kf -L "$sys" "$bin"
+
+"$tc/opt/ext-toolchain/bin/mips-mti-linux-gnu-gcc" --sysroot="$sys" \
+    -mips32r2 -mfp32 -mhard-float -EL -DPLATFORM_SF3000 -DUSE_C_SCALER \
+    -I. -Ilibretro-common/include -ffunction-sections -fdata-sections \
+    tests/integer_scaler_test.c scaler_neon.c -Wl,--gc-sections -lm -o "$bin"
+qemu-mipsel-static -cpu 74Kf -L "$sys" "$bin"

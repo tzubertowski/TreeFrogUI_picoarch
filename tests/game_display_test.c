@@ -181,6 +181,27 @@ static void check_gb_modes(void *driver, int direct, int portrait)
     assert(scale_tuple.h_mul == (portrait ? 480 : 640) && scale_tuple.v_mul == (portrait ? 854 : 480));
 }
 
+static void check_integer_modes(void *driver, int portrait)
+{
+    static const int sizes[][2] = {{256,240}, {160,144}, {256,224},
+                                    {512,224}, {240,160}, {343,193}};
+    rotated = portrait;
+    game_display_init(driver, !portrait);
+    int pw = portrait ? 854 : 640;
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        int w = sizes[i][0], h = sizes[i][1];
+        int n = pw / w < 480 / h ? pw / w : 480 / h;
+        assert(present(w, h, SCALE_SIZE_NONE, 16.0 / 9));
+        assert(visible.w == n * (portrait ? h : w));
+        assert(visible.h == n * (portrait ? w : h));
+        check_axis(portrait ? 480 : pw, visible.w, visible.x, scale_tuple.h_div);
+        check_axis(portrait ? pw : 480, visible.h, visible.y, scale_tuple.v_div);
+        if (portrait) assert(drawn == source && drawn_w == w && drawn_h == h);
+    }
+    game_display_leave();
+    rotated = 0;
+}
+
 int main(void)
 {
     var.xres = 640; var.yres = 480; var.bits_per_pixel = 16;
@@ -281,6 +302,9 @@ int main(void)
     assert(!present(159, 144, SCALE_SIZE_ASPECT, 0));
     assert(!locks && !origin.left && !origin.top);
     assert(var.xres == 640 && var.yres == 480 && !var.yoffset);
+    reject_pan = 0;
+    check_integer_modes(driver, 0);
+    check_integer_modes(driver, 1);
     dlclose(driver);
     puts("Game display checks passed");
     return 0;

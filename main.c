@@ -146,9 +146,15 @@ static void j2me_process_snapshot(void)
  *    upgrade compat (same behavior as before the split).
  *  - g_autosave_autoload: save-state behavior — auto-load the last auto-save
  *    on ANY game launch (quick-resume boot OR manual pick from FrogUI), and
- *    keep auto-saving on pause/quit. New key, defaults off. */
+ *    keep auto-saving on pause/quit. Match FrogUI when the key is absent. */
 static int g_quick_resume = 0;
 static int g_autosave_autoload = 0;
+static volatile sig_atomic_t terminating;
+static void request_termination(int sig)
+{
+	(void)sig;
+	terminating = 1;
+}
 static int g_brightness = -1;   /* parsed from settings; -1 = absent */
 /* Apply the FrogUI brightness setting to /dev/backlight. The display driver
  * resets the backlight to default when it re-inits on each game launch, and
@@ -180,7 +186,7 @@ static void load_frogui_settings(void) {
 	DBG("DBG load_frogui_settings: filter override=%d → scale_filter=%d\n",
 	        config_override, scale_filter);
 	g_quick_resume     = frogui_setting_is("auto_resume", "on");
-	g_autosave_autoload = frogui_setting_is("autosave_autoload", "on");
+	g_autosave_autoload = frogui_setting_on("autosave_autoload", 1);
 	g_stock_battery    = !frogui_setting_is("stock_battery", "off");
 	g_battery_indicator = !frogui_setting_is("battery_indicator", "off");
 	g_battery_warn     = frogui_setting_int("battery_warn", 0);
@@ -215,59 +221,56 @@ static void clear_last_game(void) {
 }
 #endif
 
-void dbg_log(const char *fmt, ...) {
-	/* Diagnostics are opt-in: pre-create log.txt on the card. */
-	static int enabled = -1;
-	static FILE *lf = NULL;
-	static unsigned log_lines;
-	if (enabled == -1) {
-		if (access("/mnt/sdcard/log.txt", F_OK) == 0) {
-			mkdir("/mnt/sdcard/logs", 0777);
-			lf = fopen("/mnt/sdcard/logs/picoarch.log", "a");
-		}
-		enabled = (lf != NULL) ? 1 : 0;
+/* Keep the budget across game launches by accounting for the existing file. */
+static void append_diagnostic(const char *path, const char *line)
+{
+	enum { LOG_LIMIT = 128 * 1024 };
+	FILE *fp = fopen(path, "a");
+	if (!fp)
+		return;
+	if (fseek(fp, 0, SEEK_END) == 0) {
+		long size = ftell(fp);
+		size_t len = strlen(line);
+		if (size >= 0 && size < LOG_LIMIT && len <= (size_t)(LOG_LIMIT - size))
+			if (fwrite(line, 1, len, fp) != len)
+				fprintf(stderr, "PicoArch: diagnostic write failed\n");
 	}
-	if (!enabled || !lf) return;
-	va_list ap;
-	va_start(ap, fmt);
-	vfprintf(lf, fmt, ap);
-	va_end(ap);
-	fflush(lf);
-	/* Keep diagnostics durable without forcing an SD sync for every frame. */
-	if ((++log_lines & 31u) == 0) fsync(fileno(lf));
+	if (fclose(fp))
+		fprintf(stderr, "PicoArch: diagnostic close failed\n");
 }
 
-void core_log_cb(enum retro_log_level level, const char *fmt, ...) {
-    static int enabled = -1;
-    static FILE *lf = NULL;
-    static unsigned log_lines;
+static int diagnostic_enabled(void)
+{
+	static int enabled = -1;
+	if (enabled < 0)
+		enabled = access("/mnt/sdcard/log.txt", F_OK) == 0;
+	return enabled;
+}
 
-    if (enabled == -1) {
-		if (access("/mnt/sdcard/log.txt", F_OK) == 0)
-			lf = fopen("/mnt/sdcard/logs/cores.log", "a");
-		enabled = (lf != NULL) ? 1 : 0;
-    }
+void dbg_log(const char *fmt, ...)
+{
+	if (!diagnostic_enabled()) return;
+	char line[1024];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	append_diagnostic("/mnt/sdcard/cubegm/logs/picoarch.log", line);
+}
 
-    if (!enabled || !lf) return;
-
-    char buffer[500];
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf(buffer, sizeof(buffer), fmt, args);
-    va_end(args);
-
-    const char *level_str = "";
-    switch (level) {
-        case RETRO_LOG_DEBUG: level_str = "DEBUG"; break;
-        case RETRO_LOG_INFO: level_str = "INFO"; break;
-        case RETRO_LOG_WARN: level_str = "WARN"; break;
-        case RETRO_LOG_ERROR: level_str = "ERROR"; break;
-        default: break;
-    }
-    
-    fprintf(lf, "[CORE][%s] %s", level_str, buffer);
-	fflush(lf);
-    if ((++log_lines & 31u) == 0) fsync(fileno(lf));
+void core_log_cb(enum retro_log_level level, const char *fmt, ...)
+{
+	int enabled = diagnostic_enabled();
+	if (!enabled && level < RETRO_LOG_ERROR) return;
+	char line[512];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	if (level >= RETRO_LOG_ERROR)
+		fprintf(stderr, "[CORE ERROR] %s", line);
+	if (enabled)
+		append_diagnostic("/mnt/sdcard/cubegm/logs/cores.log", line);
 }
 
 static void sig_hex(char *b, int *n, unsigned long v) {
@@ -862,19 +865,11 @@ void handle_emu_action(emu_action action)
 		        sf3000_use_hwdisp, scale_filter);
 #endif
 		toggle_fast_forward(1); /* Force FF off */
-		sram_write();
-		DBG("DBG EACTION_MENU: sram_write done\n");
+		if (sram_write())
+			plat_video_set_msg("Battery save failed", 2, 3000);
 #ifdef PLATFORM_SF3000
-		/* Auto-save snapshot on menu open — only safe point to save
-		 * mid-game (game is paused while menu is up). */
-		if (g_autosave_autoload && !g_is_frogui) {
-			int prev = state_slot;
-			state_slot = 9;  /* reserved auto-save/auto-load slot (10th) */
-			pa_state_write();
-			state_slot = prev;
-			sync();
-			DBG("DBG autosave_autoload: state saved to slot 99 (menu open)\n");
-		}
+		if (g_autosave_autoload && !g_is_frogui && state_autosave())
+			plat_video_set_msg("Autosave failed - check .st9", 2, 3000);
 #endif
 	}
 #ifdef MMENU
@@ -933,10 +928,10 @@ void handle_emu_action(emu_action action)
 		plat_video_set_msg(NULL, 0, 0);
 		break;
 	case EACTION_SAVE_STATE:
-		pa_state_write();
+		if (pa_state_write()) plat_video_set_msg("Save failed", 2, 3000);
 		break;
 	case EACTION_LOAD_STATE:
-		pa_state_read();
+		if (pa_state_read()) plat_video_set_msg("Load failed", 2, 3000);
 		break;
 	case EACTION_TOGGLE_FF:
 		toggle_fast_forward(0);
@@ -1257,10 +1252,10 @@ int main(int argc, char **argv) {
 	g_is_frogui = argc > 1 && argv[1] && strcmp(argv[1], FROGUI_CORE) == 0;
 	const char *profile_env = getenv("PICOARCH_MEMORY_PROFILE");
 	int j2me_profile = argc > 1 && argv[1] && strstr(argv[1], "j2me_libretro.so");
-	memory_profile_enabled = j2me_profile || (profile_env && *profile_env);
+	memory_profile_enabled = (j2me_profile && diagnostic_enabled()) || (profile_env && *profile_env);
 	memory_profile_path = (profile_env && *profile_env) ? profile_env :
-		"/mnt/sdcard/cubegm/logs/picoarch_j2me_memory.log";
-	if (j2me_profile) {
+		"/tmp/picoarch_j2me_memory.log";
+	if (j2me_profile && memory_profile_enabled) {
 		mkdir("/mnt/sdcard/cubegm/logs", 0777);
 		unlink(memory_profile_path);
 		#ifdef PLATFORM_SF3000
@@ -1279,14 +1274,14 @@ int main(int argc, char **argv) {
 	}
 	memory_profile("menu_ready");
 
-	if (argc > 1 && argv[1]) {
-		strncpy(core_path, argv[1], sizeof(core_path) - 1);
+	if (argc > 1 && argv[1] && strlen(argv[1]) < sizeof core_path) {
+		strcpy(core_path, argv[1]);
 	} else {
 		quit(-1);
 	}
 
-	if (argc > 2 && argv[2]) {
-		strncpy(content_path, argv[2], sizeof(content_path) - 1);
+	if (argc > 2 && argv[2] && strlen(argv[2]) < sizeof content_path) {
+		strcpy(content_path, argv[2]);
 	} else {
 		quit(-1);
 	}
@@ -1299,6 +1294,8 @@ int main(int argc, char **argv) {
 	}
 	
 	get_tag_name(content_path, tag_name);
+	if (!strcmp(tag_name, "..") || strlen(tag_name) + sizeof("/mnt/sdcard/picoarch//") > MAX_PATH)
+		quit(-1);
 	core_extract_name(core_path, core_name, sizeof(core_name));
 
 	memory_profile("core_open_begin");
@@ -1330,13 +1327,9 @@ int main(int argc, char **argv) {
 		if (g_quick_resume) {
 			write_last_game(core_path, content_path);
 		}
-		/* Always try slot 99 auto state on ANY game launch (quick-resume
-		 * boot redirect OR manual FrogUI pick) when autosave_autoload is on.
-		 * state_resume silently falls through if slot 99 file doesn't exist. */
-		if (g_autosave_autoload) {
-			resume_slot = 9;  /* reserved auto-save/auto-load slot (10th) */
-			DBG("DBG main: autosave_autoload → resume_slot=99\n");
-		}
+		signal(SIGTERM, request_termination);
+		if (g_autosave_autoload)
+			resume_slot = AUTO_STATE_SLOT;
 	}
 	DBG("DBG main: post-FrogUI-override scale_filter=%d quick_resume=%d autosave_autoload=%d\n",
 	        scale_filter, g_quick_resume, g_autosave_autoload);
@@ -1438,6 +1431,7 @@ int main(int argc, char **argv) {
 			static unsigned warn_fc = 0;
 			if ((++warn_fc % 300) == 0) battery_warn_poll();
 		}
+		if (terminating) should_quit = true;
 #endif
 	} while (!should_quit);
 
@@ -1455,19 +1449,20 @@ int main(int argc, char **argv) {
 /* moved to top of file */
 
 int quit(int code) {
-	menu_finish();
 #ifdef PLATFORM_SF3000
-	/* Final autosave before unloading core. */
-	if (g_autosave_autoload && !g_is_frogui && current_core.retro_unload_game) {
-		int prev = state_slot;
-		state_slot = 9;  /* reserved auto-save/auto-load slot (10th) */
-		pa_state_write();
-		state_slot = prev;
-		sync();
-		DBG("DBG quit: autosave_autoload final save to slot 99\n");
+	/* Serialize while the game and its video buffers are still alive. */
+	if (!code && g_autosave_autoload && !g_is_frogui && state_autosave())
+		fprintf(stderr, "PicoArch: autosave failed or protected\n");
+#endif
+	menu_finish();
+	core_unload();
+#ifdef PLATFORM_SF3000
+	if (terminating) {
+		/* Leave any pending launch and quick-resume marker to the supervisor. */
+		plat_finish();
+		exit(code);
 	}
 #endif
-	core_unload();
 	if (g_battery_warn_shown) { fb1g_undraw(); g_battery_warn_shown = 0; }
 	/* Preserve and reveal cubevol's stock indicator across the exec back to FrogUI. */
 	if (g_stock_battery) fb1_set_visible(1);   /* FrogUI hides the glyph itself when "Battery Indicator" is off */

@@ -1,6 +1,7 @@
 #include "frogui_settings.h"
 
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -12,7 +13,7 @@ static int frogui_setting_lookup(const char *key, char *val_buf, int val_len)
 {
 	FILE *f = fopen(FROGUI_SETTINGS_FILE, "r");
 	if (!f)
-		return -1;
+		return errno == ENOENT ? -1 : -2;
 	char line[256];
 	while (fgets(line, sizeof line, f)) {
 		char *eq = strchr(line, '=');
@@ -28,8 +29,16 @@ static int frogui_setting_lookup(const char *key, char *val_buf, int val_len)
 		fclose(f);
 		return 0;
 	}
+	int failed = ferror(f);
 	fclose(f);
-	return -1;
+	return failed ? -2 : -1;
+}
+
+int frogui_setting_on(const char *key, int default_on)
+{
+	char v[96];
+	int result = frogui_setting_lookup(key, v, sizeof v);
+	return result == -1 ? default_on : result == 0 && !strcmp(v, "on");
 }
 
 int frogui_setting_is(const char *key, const char *val)

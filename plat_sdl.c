@@ -202,7 +202,10 @@ static void *sf3000_input_thread_fn(void *unused) {
             SDL_Event ev; memset(&ev, 0, sizeof(ev));
             ev.type = (cur & mask) ? SDL_KEYDOWN : SDL_KEYUP;
             ev.key.keysym.sym = k;
-            SDL_PushEvent(&ev);
+            /* A full SDL queue must not acknowledge an undelivered edge.
+             * Retry this bit on the next sample if it still differs. */
+            if (SDL_PushEvent(&ev) < 0)
+                cur ^= mask;
         }
         prev = cur;
     }
@@ -735,7 +738,8 @@ int plat_dump_screen(const char *filename) {
 	int ret = -1;
 	SDL_Surface *surface = NULL;
 
-	snprintf(imgname, MAX_PATH, "%s.bmp", filename);
+	if (!*filename || snprintf(imgname, MAX_PATH, "%s.bmp", filename) >= MAX_PATH)
+		return -1;
 
 	if (g_menubg_src_ptr) {
 		/* Dump the captured menu-bg buffer (the live game frame snapshotted on
@@ -1830,7 +1834,7 @@ void plat_sdl_event_handler(void *event_)
 
     switch (event->type) {
         case SDL_QUIT:
-            exit(0);
+            should_quit = true;
             break;
 
         default:

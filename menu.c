@@ -616,69 +616,67 @@ static int core_options_loop(menu_entry *menu,
 	return ret;
 }
 
-static int menu_loop_core_options_page(int offset, int keys) {
-	static int sel = 0;
-	menu_entry *e_menu_core_options;
-	struct core_option_entry *page_entries[MENU_ITEMS_PER_PAGE] = {0};
-	size_t i, menu_idx;
-	struct core_option_entry *j2me_screen = options_get_entry("froggykvm_screen_size");
-	int old_j2me_screen = j2me_screen ? j2me_screen->value : -1;
-
-	/* core_option + 2 for possible "Next page" +  NULL */
-	e_menu_core_options = (menu_entry *)calloc(core_options.visible_len + 2, sizeof(menu_entry));
-
-	if (!e_menu_core_options) {
-		PA_ERROR("Error allocating core options\n");
-		return 0;
-	}
-
-	for (i = offset, menu_idx = 0; i < core_options.len && menu_idx < MENU_ITEMS_PER_PAGE; i++) {
-		struct core_option_entry *entry = &core_options.entries[i];
-		menu_entry *option;
-		const char *key = entry->key;
-
-		if (entry->blocked || !entry->visible)
-			continue;
-
-		option = &e_menu_core_options[menu_idx];
-
-		option->name = entry->desc;
-		option->beh = MB_OPT_ENUM;
-		option->var = options_get_value_ptr(key);
-		option->enabled = 1;
-		option->need_to_save = 1;
-		option->selectable = 1;
-		option->data = options_get_options(key);
-		option->help = entry->info;
-		page_entries[menu_idx] = entry;
-		menu_idx++;
-	}
-
-	if (i < core_options.len) {
-		menu_entry *option;
-		option = &e_menu_core_options[menu_idx];
-		option->name = "Next page";
-		option->beh = MB_OPT_CUSTOM;
-		option->id = i;
-		option->enabled = 1;
-		option->selectable = 1;
-		option->handler = menu_loop_core_options_page;
-	}
-
-	core_options_loop(e_menu_core_options, page_entries, menu_idx, &sel);
-
-	options_update_changed();
-	if (j2me_screen && j2me_screen->value != old_j2me_screen)
-		save_config(1);
-
-	free(e_menu_core_options);
-
-	return 0;
+static int core_options_page_move(int direction, int keys)
+{
+	return direction;
 }
 
 static int menu_loop_core_options(int id, int keys)
 {
-	return menu_loop_core_options_page(0, keys);
+	struct core_option_entry *screen = options_get_entry("froggykvm_screen_size");
+	int old_screen = screen ? screen->value : -1;
+	size_t total = 0, page = 0;
+
+	for (size_t i = 0; i < core_options.len; i++)
+		if (core_options.entries[i].visible && !core_options.entries[i].blocked)
+			total++;
+	if (!total)
+		return 0;
+
+	size_t pages = (total - 1) / MENU_ITEMS_PER_PAGE + 1;
+	for (;;) {
+		menu_entry menu[MENU_ITEMS_PER_PAGE + 3] = {0};
+		struct core_option_entry *entries[MENU_ITEMS_PER_PAGE];
+		size_t skip = page * MENU_ITEMS_PER_PAGE, count = 0;
+		int sel = 0;
+
+		for (size_t i = 0; i < core_options.len && count < MENU_ITEMS_PER_PAGE; i++) {
+			struct core_option_entry *entry = &core_options.entries[i];
+			if (!entry->visible || entry->blocked)
+				continue;
+			if (skip) {
+				skip--;
+				continue;
+			}
+			entries[count] = entry;
+			menu[count++] = (menu_entry){
+				.name = entry->desc ? entry->desc : entry->key,
+				.beh = MB_OPT_ENUM, .var = &entry->value,
+				.enabled = 1, .selectable = 1, .need_to_save = 1,
+				.data = (const void *)entry->labels, .help = entry->info,
+			};
+		}
+
+		if (pages > 1) {
+			menu[count] = (menu_entry){
+				.name = "Next page", .beh = MB_OPT_CUSTOM, .id = 1,
+				.enabled = 1, .selectable = 1, .handler = core_options_page_move,
+			};
+			menu[count + 1] = (menu_entry){
+				.name = "Previous page", .beh = MB_OPT_CUSTOM, .id = -1,
+				.enabled = 1, .selectable = 1, .handler = core_options_page_move,
+			};
+		}
+		int move = core_options_loop(menu, entries, count, &sel);
+		if (!move)
+			break;
+		page = move > 0 ? (page + 1) % pages : (page + pages - 1) % pages;
+	}
+
+	options_update_changed();
+	if (screen && screen->value != old_screen)
+		save_config(1);
+	return 0;
 }
 
 static const char h_rm_config_game[]  = "Removes game-specific config file";
