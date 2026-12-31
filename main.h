@@ -22,6 +22,7 @@ extern bool should_quit;
 extern unsigned current_audio_buffer_size;
 extern char core_name[MAX_PATH];
 extern int config_override;
+extern int config_game_filter;   /* the game config itself sets scale_filter (FrogUI's filter must not override it) */
 
 #ifdef MMENU
 extern void* mmenu;
