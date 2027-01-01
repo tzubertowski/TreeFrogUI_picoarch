@@ -572,6 +572,8 @@ void set_defaults(void)
 	show_hud = 1;
 	enable_audio = 1;
 	scale_effect = default_scale_effect;
+	ge_games = 0;
+	ge_prescale = 1;
 	// max_upscale = 8;
 	
 	scale_update_scaler();
